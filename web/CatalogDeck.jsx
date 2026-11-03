@@ -26,18 +26,25 @@ export function CatalogDeck({ groups, renderItem, layout, scale = 1, back, title
   }, [])
 
   const role = it => it.style?.placement || 'grid'
-  const controls = groups.flatMap(g => g.items.filter(it => role(it) === 'toolbar'))
-  const categories = groups.map(g => ({ ...g, items: g.items.filter(it => role(it) !== 'toolbar') }))
-    .filter(g => g.items.length)
-  const current = categories.find(g => g.name === selected) || categories[0]
-  // Suche (Mediathek): eine Kategorie mit Suchfeld zeigt kompakt Leiste + Trefferzeilen statt Kachelraster.
   const kind = it => (kindOf ? kindOf(it) : '')
-  const searchIt = current?.items.find(it => kind(it) === 'search')
-  const hintIt = searchIt ? current.items.find(it => kind(it) === 'hint') : null
-  const hits = searchIt ? current.items.filter(it => kind(it) === 'hit') : []
-  const countOf = g => g.items.some(it => kind(it) === 'search')
-    ? g.items.filter(it => kind(it) === 'hit' && textOf && textOf(it)).length
-    : g.items.filter(it => role(it) !== 'category').length
+  const controls = groups.flatMap(g => g.items.filter(it => role(it) === 'toolbar'))
+  const all = groups.map(g => ({ ...g, items: g.items.filter(it => role(it) !== 'toolbar') }))
+    .filter(g => g.items.length)
+  // Suche (Mediathek) ist keine Kategorie (Richard 03.11.2026): ihr Feld steht oben in der Leiste,
+  // die Trefferzeilen ersetzen die Kategorie-Ansicht, solange gesucht wird. Rolle = Praesentationsdaten.
+  const isSearch = g => g.items.some(it => kind(it) === 'search')
+  const searchGroup = all.find(isSearch)
+  const categories = all.filter(g => !isSearch(g))
+  const searchIt = searchGroup?.items.find(it => kind(it) === 'search')
+  const hintIt = searchGroup?.items.find(it => kind(it) === 'hint')
+  const hits = searchGroup ? searchGroup.items.filter(it => kind(it) === 'hit') : []
+  const query = searchIt && textOf ? String(textOf(searchIt) || '').trim() : ''
+  const [showSearch, setShowSearch] = useState(false)
+  useEffect(() => { setShowSearch(Boolean(query)) }, [query])
+  const searching = Boolean(query && showSearch)
+  const hitCount = hits.filter(it => textOf && textOf(it)).length
+  const current = categories.find(g => g.name === selected) || categories[0]
+  const countOf = g => g.items.filter(it => role(it) !== 'category').length
   const shortcuts = current?.items.filter(it => role(it) === 'category') || []
   const items = current?.items.filter(it => role(it) !== 'category') || []
   const gap = (layout.gap ?? 12) * scale
@@ -57,6 +64,8 @@ export function CatalogDeck({ groups, renderItem, layout, scale = 1, back, title
     <header class="catalog-top">
       {back && <button class="catalog-command" onClick={back}>‹ Zurück</button>}
       <strong>{title}</strong>
+      {searchIt && <div class="catalog-top-search" onFocusCapture={() => { if (query) setShowSearch(true) }}>
+        {renderItem(searchIt, true)}</div>}
       <div class="catalog-controls">{controls.map(it => renderItem(it, true))}{extra}</div>
     </header>
     {error && <div class="catalog-error" role="alert">{error}</div>}
@@ -64,9 +73,9 @@ export function CatalogDeck({ groups, renderItem, layout, scale = 1, back, title
       <aside class="catalog-sidebar" aria-label="Kategorien">
         <nav>
           {categories.slice(shownCategoryPage * categorySize, (shownCategoryPage + 1) * categorySize).map(g =>
-            <button key={g.name} class={'catalog-category' + (g.name === current?.name ? ' active' : '')}
-              aria-pressed={g.name === current?.name}
-              onClick={() => { setSelected(g.name); setPage(0) }}>
+            <button key={g.name} class={'catalog-category' + (!searching && g.name === current?.name ? ' active' : '')}
+              aria-pressed={!searching && g.name === current?.name}
+              onClick={() => { setSelected(g.name); setPage(0); setShowSearch(false) }}>
               <span>{g.name}</span><small>{countOf(g)}</small>
             </button>)}
         </nav>
@@ -77,20 +86,19 @@ export function CatalogDeck({ groups, renderItem, layout, scale = 1, back, title
         </div>}
       </aside>
       <main class="catalog-main">
-        <div class="catalog-heading">{layout.show_category_titles !== false && <h2>{current?.name || 'Keine Einträge'}</h2>}
-          <div>{shortcuts.map(it => renderItem(it, true))}</div>
+        <div class="catalog-heading">{layout.show_category_titles !== false && <h2>{searching ? searchGroup.name : (current?.name || 'Keine Einträge')}</h2>}
+          <div>{searching ? null : shortcuts.map(it => renderItem(it, true))}</div>
         </div>
         <div class="catalog-grid-space" ref={bodyRef}>
-          {searchIt ? <div class="catalog-search">
-            <div class="catalog-search-bar">{renderItem(searchIt, true)}
-              {hintIt && <span class="catalog-search-hint">{String((textOf && textOf(hintIt)) || '').split('\n').join(' · ')}</span>}</div>
+          {searching ? <div class="catalog-search">
+            {hintIt && <div class="catalog-search-bar"><span class="catalog-search-hint">{String((textOf && textOf(hintIt)) || '').split('\n').join(' · ')}</span></div>}
             <div class="catalog-hits">{hits.map(it => renderItem(it))}</div>
           </div> : <div class="catalog-grid" style={{ gap, gridTemplateColumns: `repeat(${columns}, minmax(0, 1fr))`, gridTemplateRows: `repeat(${rows}, minmax(0, 1fr))` }}>
             {items.slice(shownPage * perPage, (shownPage + 1) * perPage).map(it => renderItem(it))}
           </div>}
         </div>
         <footer class="catalog-pages">
-          {searchIt ? <span>{countOf(current)} Treffer</span> : <>
+          {searching ? <span>{hitCount} Treffer</span> : <>
             <span>{items.length} Einträge</span>
             <div><button aria-label="Vorige Seite" disabled={!shownPage} onClick={() => setPage(shownPage - 1)}>‹ Zurück</button>
               <span aria-live="polite">{shownPage + 1} / {pageCount}</span>

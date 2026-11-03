@@ -611,3 +611,52 @@ def test_search_hit_visual_carries_title_origin_and_short_key_text(tmp_path):
     empty = svc._resolve(next(b for b in svc._buttons if b["id"] == "jb_find_slot_2"),
                          svc._eval_monitor(next(b for b in svc._buttons if b["id"] == "jb_find_slot_2")))
     assert empty["value"] == "" and not empty.get("meta")
+
+
+def test_view_all_tile_says_alle_titel_laden_and_follows_the_library_config(tmp_path):
+    """Richard 03.11.2026: die Werkzeugtaste heisst „Alle Titel laden“, ohne Gruppennamen; ein
+    frueherer Generatorstand wird ersetzt, eine Nutzerbeschriftung bleibt."""
+    svc, lib = _by_style_setup(tmp_path)
+    lib.set_config(label="Audio-Show", icon="🎸")
+    svc.populate_jukebox("main")
+    btn = next(b for b in svc._buttons if b["id"] == "jb_view_all")
+    assert btn["default"]["title"] == "Alle Titel\nladen"
+    assert [s["title"] for s in btn["states"]] == ["Alle Titel\ngeladen", "Alle Titel\nladen"]
+    assert btn["label"] == "🎸 Audio-Show Alle Titel laden", "Pool-Name behaelt die Mediathek"
+    # Altbestand (Generator vor 03.11.) wird aufgefrischt
+    btn["default"] = {"icon": "📚", "title": "🎸 Audio-Show\nalle laden", "color": "off"}
+    btn["states"] = [
+        {"when": {"op": "eq", "value": "all"}, "icon": "📚", "title": "🎸 Audio-Show\nalle geladen", "color": "accent", "blink": False},
+        {"when": {"op": "any"}, "icon": "📚", "title": "🎸 Audio-Show\nalle laden", "color": "off"}]
+    btn["label"] = "🎸 Audio-Show alle laden"
+    svc.populate_jukebox("main")
+    btn = next(b for b in svc._buttons if b["id"] == "jb_view_all")
+    assert btn["default"]["title"] == "Alle Titel\nladen" and btn["label"].endswith("Alle Titel laden")
+    # Config-Beschriftung greift auch nachtraeglich; eine Nutzerbeschriftung bleibt.
+    lib.set_config(view_all_label="Alles\nzeigen", view_all_active_label="Alles\nda")
+    svc.populate_jukebox("main")
+    btn = next(b for b in svc._buttons if b["id"] == "jb_view_all")
+    assert btn["default"]["title"] == "Alles\nzeigen" and btn["states"][0]["title"] == "Alles\nda"
+    btn["default"] = {"icon": "📚", "title": "Meins", "color": "off"}
+    svc.populate_jukebox("main")
+    btn = next(b for b in svc._buttons if b["id"] == "jb_view_all")
+    assert btn["default"]["title"] == "Meins"
+
+
+def test_style_icon_prefixes_the_category_and_renames_it_in_place(tmp_path):
+    """Richard 03.11.2026: vor jede Kategorie ein Emote — ``styles.json → <stil>.icon``. Ein
+    bestehender Abschnitt wird an seinem Platz umbenannt, Tasten wandern mit."""
+    svc, lib = _by_style_setup(tmp_path)
+    lib.set_styles({"metal": {"label": "Metal"}, "dj": {"label": "DJ"}, "musical": {"label": "Musical"}})
+    svc.populate_jukebox("main")
+    before = list(svc._deck("main")["categories"])
+    assert "Metal" in before and "DJ" in before
+    lib.set_styles({"metal": {"label": "Metal", "icon": "🤘"}, "dj": {"label": "DJ", "icon": "🎧"},
+                    "musical": {"label": "Musical"}})
+    svc.populate_jukebox("main")
+    deck = svc._deck("main")
+    after = deck["categories"]
+    assert after == [{"Metal": "🤘 Metal", "DJ": "🎧 DJ"}.get(c, c) for c in before], (before, after)
+    cats = {it["category"] for it in deck["items"] if it["button"] in ("jb_metal_a", "jb_random_metal", "jb_dj_d")}
+    assert cats == {"🤘 Metal", "🎧 DJ"}, cats
+    assert "Musical" in after, "Stil ohne Icon behaelt seinen Namen"

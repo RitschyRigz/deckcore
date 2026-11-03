@@ -5324,6 +5324,12 @@ class DeckCoreService:
         def style_label(sid: str) -> str:
             return str((styles.get(sid) or {}).get("label") or sid or "Musik")
 
+        def style_cat(sid: str) -> str:
+            """Abschnittsname eines Stils: optionales ``styles.json → <stil>.icon`` vor dem Label
+            (Richard 03.11.2026: „vor jede Kategorie noch ein Emote“). Ohne Icon = Label."""
+            icon = str((styles.get(sid) or {}).get("icon") or "").strip()
+            return f"{icon} {style_label(sid)}" if icon else style_label(sid)
+
         def upsert(fn: dict, old_generated: "Optional[dict | list]" = None) -> None:
             existing = pool_by_id.get(fn["id"])
             if existing is not None:
@@ -5380,15 +5386,31 @@ class DeckCoreService:
         wanted.append((prefix + "stop", group))
         lib_key, _entry = self._library_entry(prefix=prefix)
         if config_view != "all":
-            view_states = [
-                {"when": {"op": "eq", "value": "all"}, "icon": "📚", "title": f"{group}\nalle geladen", "color": "accent", "blink": False},
-                {"when": {"op": "any"}, "icon": "📚", "title": f"{group}\nalle laden", "color": "off"},
-            ]
-            upsert({"id": prefix + "view_all", "label": f"{group} alle laden", "pool_cat": group,
+            # Beschriftung aus der Mediathek-Config (``view_all_label`` / ``view_all_active_label``,
+            # ``\n`` = Zeilenumbruch); Default ohne Gruppennamen (Richard 03.11.2026: „Alle Titel
+            # laden“). Der Pool-Name behaelt die Mediathek, damit Tasten unterscheidbar bleiben.
+            jcfg = jb.config() or {}
+            view_title = str(jcfg.get("view_all_label") or "Alle Titel\nladen")
+            view_active = str(jcfg.get("view_all_active_label") or "Alle Titel\ngeladen")
+
+            def view_states(idle: str, active: str) -> list:
+                return [
+                    {"when": {"op": "eq", "value": "all"}, "icon": "📚", "title": active, "color": "accent", "blink": False},
+                    {"when": {"op": "any"}, "icon": "📚", "title": idle, "color": "off"},
+                ]
+            # Fruehere Generatorstaende (mit Gruppennamen bzw. Standardtext) werden ersetzt, solange
+            # der Nutzer sie nicht veraendert hat — so greift auch eine spaeter geaenderte Config.
+            old_view = [{"label": label,
+                         "states": view_states(idle, active),
+                         "default": {"icon": "📚", "title": idle, "color": "off"}}
+                        for label, idle, active in (
+                            (f"{group} alle laden", f"{group}\nalle laden", f"{group}\nalle geladen"),
+                            (f"{group} Alle Titel laden", "Alle Titel\nladen", "Alle Titel\ngeladen"))]
+            upsert({"id": prefix + "view_all", "label": f"{group} {' '.join(view_title.split())}", "pool_cat": group,
                     "action": {"type": "library_view", "library": lib_key, "prefix": prefix, "mode": "toggle"},
                     "monitor": {"type": "library_view", "library": lib_key, "prefix": prefix},
-                    "states": view_states,
-                    "default": {"icon": "📚", "title": f"{group}\nalle laden", "color": "off"}})
+                    "states": view_states(view_title, view_active),
+                    "default": {"icon": "📚", "title": view_title, "color": "off"}}, old_view)
             wanted.append((prefix + "view_all", group))
         # Suche (Richard 29.10.2026): ``config.json → search_slots`` N > 0 = Abschnitt mit Suchfeld,
         # Hinweis, „loeschen" und N festen Trefferplaetzen (stabile Kennungen → aufs Elgato ziehbar).
@@ -5592,7 +5614,7 @@ class DeckCoreService:
             n += 1
         for sid in order:
             label = style_label(sid)
-            cat = label
+            cat = style_cat(sid)
             upsert({"id": prefix + "random_" + _slug(sid), "label": f"{pick_label}: {label}", "pool_cat": group, meta_prefix + "_style": sid,
                     "action": {"type": action_type, "mode": "random", "style": sid, "pick": category_pick},
                     "monitor": {"type": monitor_type, "style": sid},
@@ -5627,8 +5649,14 @@ class DeckCoreService:
             self._pool_remove(bid, remember=False)
         # Deck: Abschnitte + Reihenfolge (fremde Items bleiben vorn, wo sie sind)
         if deck is not None:
-            cats = [group] + extra_cats + [style_label(s) for s in order]
+            cats = [group] + extra_cats + [style_cat(s) for s in order]
             existing_cats = list(deck.get("categories") or [])
+            # Bekommt ein Stil ein Icon (oder ein anderes), wird sein Abschnitt an Ort und Stelle
+            # umbenannt — die Reihenfolge des Decks bleibt, kein leerer Alt-Abschnitt.
+            for s in styles:
+                old_name, new_name = style_label(s), style_cat(s)
+                if old_name != new_name and old_name in existing_cats and new_name not in existing_cats:
+                    existing_cats[existing_cats.index(old_name)] = new_name
             if jb.config().get("sections_follow_library"):
                 # Opt-in (Richard 06.10.2026, TTS-Box): die Mediathek bestimmt die Reihenfolge
                 # der Abschnitte — Sammel-Abschnitte zuerst, dann die Stile in Katalogordnung;
@@ -5674,7 +5702,8 @@ class DeckCoreService:
                 # Kategorien dieser Mediathek ohne Treffer verschwinden vom Deck (Richard
                 # 29.10.2026); fremde Abschnitte und die Sammel-Abschnitte bleiben.
                 used = {it.get("category") for it in deck["items"]}
-                mine_cats = {style_label(s) for s in styles} | {style_label(s) for s in present}
+                mine_cats = ({style_label(s) for s in styles} | {style_label(s) for s in present}
+                             | {style_cat(s) for s in styles} | {style_cat(s) for s in present})
                 deck["categories"] = [c for c in deck["categories"] if c not in mine_cats or c in used]
         self._save(); self._schedule_recompute(); self._publish_cfg()
         return {"ok": True, "buttons": n, "removed": len(removed), "styles": order, "deck": deck_id or None}
