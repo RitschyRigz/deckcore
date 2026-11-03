@@ -5726,8 +5726,42 @@ class DeckCoreService:
                 mine_cats = ({style_label(s) for s in styles} | {style_label(s) for s in present}
                              | {style_cat(s) for s in styles} | {style_cat(s) for s in present})
                 deck["categories"] = [c for c in deck["categories"] if c not in mine_cats or c in used]
+            self._order_collection_sections(deck)
         self._save(); self._schedule_recompute(); self._publish_cfg()
         return {"ok": True, "buttons": n, "removed": len(removed), "styles": order, "deck": deck_id or None}
+
+    # Rollen der Sammel-Abschnitte in Deck-Reihenfolge (Richard 03.11.2026: „Neueste zuoberst,
+    # dann Favoriten“). Ein Deck darf eine eigene Folge tragen (``deck.section_order``).
+    SECTION_ORDER_DEFAULT = ("match", "new", "fav")
+
+    def _order_collection_sections(self, deck: dict) -> None:
+        """Sammel-Abschnitte ALLER Mediatheken eines Decks nach Rolle vorn ordnen — nach jedem
+        Abgleich, egal welche Mediathek zuletzt lief (Codex R4 F15: zwei Mediatheken im
+        Nipples-Deck). Rolle eines Abschnitts = ``<meta>_section`` seiner Tasten (match/new/fav);
+        alle anderen Abschnitte behalten ihre Reihenfolge dahinter."""
+        order = deck.get("section_order")
+        roles = [str(r) for r in order] if isinstance(order, list) else list(self.SECTION_ORDER_DEFAULT)
+        by_id = {b.get("id"): b for b in self._buttons}
+        role_of: dict[str, str] = {}
+        for it in deck.get("items") or []:
+            cat = str(it.get("category") or "")
+            if not cat or cat in role_of:
+                continue
+            btn = by_id.get(it.get("button")) or {}
+            role = next((str(v) for k, v in btn.items() if k.endswith("_section") and v), "")
+            if role in roles:
+                role_of[cat] = role
+        cats = list(deck.get("categories") or [])
+        mine = [c for c in cats if c in role_of]
+        if not mine:
+            return
+        # Der Block steht, wo der erste Sammel-Abschnitt stand (Gruppen-/Werkzeug-Abschnitte davor
+        # bleiben davor); innerhalb: Rolle, dann bisherige Reihenfolge.
+        at = cats.index(mine[0])
+        block = sorted(mine, key=lambda c: (roles.index(role_of[c]), cats.index(c)))
+        rest = [c for c in cats if c not in role_of]
+        head = [c for c in rest if cats.index(c) < at]
+        deck["categories"] = head + block + [c for c in rest if c not in head]
 
     def replace_generated_page(self, deck_id: str, prefix: str, entries: list, *,
                                pool_cat: str = "", categories: Optional[list] = None) -> dict:

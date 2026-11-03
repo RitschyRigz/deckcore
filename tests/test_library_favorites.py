@@ -194,3 +194,40 @@ def test_two_libraries_sharing_a_section_keep_their_positions(tmp_path):
     svc.populate_library(b, "main", group="Clips", prefix="cb_")
     now = favs()
     assert [x for x in now if x in first] == first and len(now) == 3
+
+
+def test_shared_deck_keeps_every_newest_above_favorites_in_any_sync_order_codex_r4_f15(tmp_path):
+    """Codex R4 F15 (Nipples-Deck): zwei Mediatheken, eine mit ``sections_follow_library``. Nach
+    jedem Abgleich, in jeder Reihenfolge, stehen ALLE Neueste-Abschnitte oben, dann Favoriten."""
+    svc = _svc(tmp_path)
+    a = _lib(tmp_path / "a")
+    a.set_config(sections_follow_library=True, recent_label="🆕 Neueste")
+    music_b = tmp_path / "b" / "music" / "cozy"
+    music_b.mkdir(parents=True)
+    for name in ("2026-10-01 - Clip Eins.wav", "2026-10-02 - Clip Zwei.wav"):
+        (music_b / name).write_bytes(b"RIFF")
+    b = jb.Jukebox(tmp_path / "b" / "rt", mpv_resolver=lambda p: "", run_actions=lambda x, v: {}, publish=None)
+    b.set_config(library_dir=str(tmp_path / "b" / "music"), recent_section=2, recent_label="🆕 Neueste Clips")
+    a.favorite(a.library()[0]["id"], True)
+    b.favorite(b.library()[0]["id"], True)
+
+    def run(*libs):
+        for lib in libs:
+            if lib is a:
+                svc.populate_library(a, "main", group="TTS", prefix="ta_")
+            else:
+                svc.populate_library(b, "main", group="Clips", prefix="cb_")
+        cats = svc._decks[0]["categories"]
+        coll = [c for c in cats if c in ("🆕 Neueste", "🆕 Neueste Clips", "⭐ Favoriten")]
+        first_style = min(cats.index(c) for c in ("metal", "cozy"))
+        assert all(cats.index(c) < first_style for c in coll), cats   # Sammlungen vor jedem Stil
+        assert cats.index(coll[0]) + len(coll) - 1 == cats.index(coll[-1]), cats   # ein Block
+        return coll
+
+    expected = ["🆕 Neueste", "🆕 Neueste Clips", "⭐ Favoriten"]
+    assert run(a, b, a) == expected
+    assert run(b, a, b) == expected
+    assert run(a) == expected and run(b) == expected
+    # Ein Deck darf seine eigene Folge tragen (Daten, kein Code)
+    svc._decks[0]["section_order"] = ["fav", "new"]
+    assert run(a) == ["⭐ Favoriten", "🆕 Neueste", "🆕 Neueste Clips"]
