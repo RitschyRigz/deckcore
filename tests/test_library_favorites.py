@@ -60,7 +60,7 @@ def test_populate_adds_favorites_and_recent_sections_with_long_press(tmp_path):
     assert fav_btn["action"] == {"type": "jukebox", "mode": "toggle", "track": tid}
     deck = svc._decks[0]
     cats = deck["categories"]
-    assert cats.index("⭐ Favoriten") < cats.index("🆕 Neueste") < cats.index("metal")
+    assert cats.index("🆕 Neueste") < cats.index("⭐ Favoriten") < cats.index("metal")   # Richard 03.11.: Neueste zuoberst
     # Stern weg -> Zweittaste weg, Track-Taste bleibt
     lib.favorite(tid, False)
     svc.populate_library(lib, "main", group="Jukebox")
@@ -130,7 +130,7 @@ def test_star_marks_the_main_button_and_sections_follow_library(tmp_path):
     other = next(b for b in svc._buttons if b["id"] == "jb_" + next(
         t["id"] for t in lib.library() if "Dritter" in t["title"]))
     assert not other["default"]["title"].startswith("⭐")
-    assert svc._decks[0]["categories"] == ["Jukebox", "⭐ Favoriten", "🆕 Neueste", "metal", "Fremd"]
+    assert svc._decks[0]["categories"] == ["Jukebox", "🆕 Neueste", "⭐ Favoriten", "metal", "Fremd"]
     # Stern weg → Abzeichen weg (Generator-Titel folgt dem Katalog)
     lib.favorite(tid, False)
     svc.populate_library(lib, "main", group="Jukebox")

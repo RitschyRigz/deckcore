@@ -701,3 +701,15 @@ def test_style_icon_changes_and_removal_keep_the_position_codex_r2_f08(tmp_path)
     deck["items"].append({"button": "fremd_x", "category": "🤘 Metal", "style": {}, "hidden": False})
     cats = run("🎸")
     assert "🤘 Metal" in cats and cats.index("🤘 Metal") == base.index("Metal") and cats[-1] == "🎸 Metal", cats
+
+
+def test_search_fields_from_the_library_config_are_searched_too(tmp_path):
+    """Richard 03.11.2026: Woerter im gesprochenen Text finden (``search_fields``, Zeile oder meta)."""
+    svc, lib, _played = _search_setup(tmp_path, slots=3)
+    lib.update_track_meta("musical_lisa_ballade", {"text": "Ein Lied ueber Wilhelmswasser"})
+    assert svc._press("jb_find_input", shown="wilhelmswasser")["success"]
+    assert svc.library_search_state("jukebox")["total"] == 0, "ohne search_fields nur Titel/Stil/Pfad"
+    lib.set_config(search_fields=["text"])
+    assert svc._press("jb_find_input", shown="wilhelmswasser")["success"]
+    st = svc.library_search_state("jukebox")
+    assert st["total"] == 1 and st["hits"][0]["id"] == "musical_lisa_ballade", st

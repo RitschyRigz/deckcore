@@ -5517,6 +5517,9 @@ class DeckCoreService:
                        and t.get("style") not in recent_skip][:recent_n]
             if recents:
                 extra_sections.append(("new_", recent_label, recents))
+        # Neueste vor Favoriten (Richard 03.11.2026, gleiche Ordnung in jedem Mediathek-Deck);
+        # wirkt auf neue Abschnitte und auf Decks mit ``sections_follow_library``.
+        extra_sections.sort(key=lambda sec: 0 if sec[0] == "new_" else 1)
         # Sammel-Abschnitt „passend" (``config.json → match_section``, Host-Matcher siehe
         # ``register_library_matcher``): alle Titel, deren Schluessel zum aktuellen Wert des
         # Hosts passt, neueste zuerst — immer der ERSTE Abschnitt. Passt nichts (oder ist der
@@ -6298,11 +6301,17 @@ class DeckCoreService:
         return max(0, min(int(DeckCoreService.SEARCH_SLOTS_MAX), n))
 
     @staticmethod
-    def _search_text(t: dict, styles: dict) -> str:
+    def _search_text(t: dict, styles: dict, fields: "tuple[str, ...]" = ()) -> str:
+        """Durchsuchter Text eines Titels: Titel, Urheber, Pfad, Stil — plus die Felder aus
+        ``config.json → search_fields`` der Mediathek (Zeile oder ``meta``), z. B. der volle
+        gesprochene Text einer TTS-Nachricht (Richard 03.11.2026: „nach Woertern suchen, Titel
+        alleine sagt bei den Nipples nix“)."""
         style = str(t.get("style") or "")
         label = str((styles.get(style) or {}).get("label") or "") if isinstance(styles, dict) else ""
+        meta = t.get("meta") if isinstance(t.get("meta"), dict) else {}
+        extra = " ".join(str(t.get(k) or meta.get(k) or "") for k in fields)
         return " ".join(str(t.get(k) or "") for k in ("title", "artist", "rel", "file")).casefold() \
-            + " " + style.casefold() + " " + label.casefold()
+            + " " + style.casefold() + " " + label.casefold() + " " + extra.casefold()
 
     def library_search(self, key: str = "", prefix: str = "", q: str = "") -> dict:
         """Suchtext einer Mediathek setzen (leer = loeschen). Treffer kommen aus dem vorbereiteten
@@ -6330,9 +6339,14 @@ class DeckCoreService:
                 styles = lib.styles() or {}
             except Exception:  # noqa: BLE001
                 styles = {}
+            try:
+                raw_fields = (lib.config() or {}).get("search_fields") or []
+            except Exception:  # noqa: BLE001
+                raw_fields = []
+            fields = tuple(str(f) for f in raw_fields if str(f or "").strip()) if isinstance(raw_fields, list) else ()
             # Nur der vorbereitete Stand (R18 F54): kein Vorfilter, kein Lauf beim Tippen.
             rows = [t for t in self._library_rows(lib, refresh=False)
-                    if all(tok in self._search_text(t, styles) for tok in toks)]
+                    if all(tok in self._search_text(t, styles, fields) for tok in toks)]
             rows.sort(key=lambda t: (-float(t.get("added_at") or t.get("mtime") or 0), str(t.get("rel") or "")))
             total = len(rows)
             hits = rows[:slots]

@@ -8,6 +8,9 @@
 .catalog-top-search { flex:1 1 220px; min-width:140px; max-width:460px; }
 .catalog-top-search .t-key.t-search { width:100%; max-width:none; height:44px; min-height:44px; padding:0; background:transparent; border:0; box-shadow:none; }
 .catalog-top-search .t-search-input { min-height:42px; font-size:16px; }
+.catalog-top-search { display:flex; align-items:center; gap:6px; }
+.catalog-top-search-label { flex:none; font-size:12px; color:var(--muted); white-space:nowrap; }
+.catalog-top-search.active .t-search-input { border-color:var(--acc, #6cf); }
 .catalog-command { display:inline-flex; align-items:center; justify-content:center; gap:8px; min-height:44px; padding:8px 15px; border-radius:10px; border:1px solid var(--line); color:var(--fg); background:var(--bg3); font:inherit; font-size:14px; font-weight:650; cursor:pointer; }
 .catalog-command svg { width:18px; height:18px; }
 .catalog-command .sd-icon { font-size:20px; }
