@@ -660,3 +660,44 @@ def test_style_icon_prefixes_the_category_and_renames_it_in_place(tmp_path):
     cats = {it["category"] for it in deck["items"] if it["button"] in ("jb_metal_a", "jb_random_metal", "jb_dj_d")}
     assert cats == {"🤘 Metal", "🎧 DJ"}, cats
     assert "Musical" in after, "Stil ohne Icon behaelt seinen Namen"
+
+
+def test_view_all_follows_every_later_config_change_codex_r2_f11(tmp_path):
+    svc, lib = _by_style_setup(tmp_path)
+    lib.set_config(view_all_label="Alle A", view_all_active_label="A geladen")
+    svc.populate_jukebox("main")
+    lib.set_config(view_all_label="Alle B", view_all_active_label="B geladen")
+    svc.populate_jukebox("main")
+    btn = next(b for b in svc._buttons if b["id"] == "jb_view_all")
+    assert btn["default"]["title"] == "Alle B"
+    assert [s["title"] for s in btn["states"]] == ["B geladen", "Alle B"]
+    assert btn["label"].endswith("Alle B")
+    # eine echte Nutzeranpassung bleibt auch beim naechsten Config-Wechsel
+    btn["states"] = [{"when": {"op": "any"}, "icon": "📚", "title": "Meins", "color": "off"}]
+    lib.set_config(view_all_label="Alle C", view_all_active_label="C geladen")
+    svc.populate_jukebox("main")
+    btn = next(b for b in svc._buttons if b["id"] == "jb_view_all")
+    assert btn["states"][0]["title"] == "Meins" and btn["default"]["title"] == "Alle C"
+
+
+def test_style_icon_changes_and_removal_keep_the_position_codex_r2_f08(tmp_path):
+    svc, lib = _by_style_setup(tmp_path)
+    styles = {"metal": {"label": "Metal"}, "dj": {"label": "DJ"}, "musical": {"label": "Musical"}}
+    lib.set_styles(styles)
+    svc.populate_jukebox("main")
+    base = list(svc._deck("main")["categories"])
+
+    def run(icon):
+        lib.set_styles({**styles, "metal": {"label": "Metal", **({"icon": icon} if icon else {})}})
+        svc.populate_jukebox("main")
+        return svc._deck("main")["categories"]
+
+    for icon, name in (("🤘", "🤘 Metal"), ("🎸", "🎸 Metal"), (None, "Metal")):
+        cats = run(icon)
+        assert cats == [name if c == "Metal" else c for c in base], (icon, cats)
+    # ein Abschnitt mit fremden Tasten wird nie umbenannt
+    run("🤘")
+    deck = svc._deck("main")
+    deck["items"].append({"button": "fremd_x", "category": "🤘 Metal", "style": {}, "hidden": False})
+    cats = run("🎸")
+    assert "🤘 Metal" in cats and cats.index("🤘 Metal") == base.index("Metal") and cats[-1] == "🎸 Metal", cats

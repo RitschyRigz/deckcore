@@ -5398,20 +5398,28 @@ class DeckCoreService:
                     {"when": {"op": "eq", "value": "all"}, "icon": "📚", "title": active, "color": "accent", "blink": False},
                     {"when": {"op": "any"}, "icon": "📚", "title": idle, "color": "off"},
                 ]
-            # Fruehere Generatorstaende (mit Gruppennamen bzw. Standardtext) werden ersetzt, solange
-            # der Nutzer sie nicht veraendert hat — so greift auch eine spaeter geaenderte Config.
+            # Fruehere Generatorstaende werden ersetzt, solange der Nutzer sie nicht veraendert hat:
+            # der zuletzt GESCHRIEBENE Stand (``<meta>_gen_view``, so greift jede spaetere
+            # Config-Aenderung — Codex R2 F11) und die Altbestaende vor dem Merken (Gruppenname).
+            view_id = prefix + "view_all"
+            gen_key = meta_prefix + "_gen_view"
+            view_gen = {"label": f"{group} {' '.join(view_title.split())}",
+                        "states": view_states(view_title, view_active),
+                        "default": {"icon": "📚", "title": view_title, "color": "off"}}
             old_view = [{"label": label,
                          "states": view_states(idle, active),
                          "default": {"icon": "📚", "title": idle, "color": "off"}}
                         for label, idle, active in (
                             (f"{group} alle laden", f"{group}\nalle laden", f"{group}\nalle geladen"),
                             (f"{group} Alle Titel laden", "Alle Titel\nladen", "Alle Titel\ngeladen"))]
-            upsert({"id": prefix + "view_all", "label": f"{group} {' '.join(view_title.split())}", "pool_cat": group,
+            prev_view = (pool_by_id.get(view_id) or {}).get(gen_key)
+            if isinstance(prev_view, dict):
+                old_view.append(prev_view)
+            upsert({"id": view_id, "pool_cat": group, **view_gen,
                     "action": {"type": "library_view", "library": lib_key, "prefix": prefix, "mode": "toggle"},
-                    "monitor": {"type": "library_view", "library": lib_key, "prefix": prefix},
-                    "states": view_states(view_title, view_active),
-                    "default": {"icon": "📚", "title": view_title, "color": "off"}}, old_view)
-            wanted.append((prefix + "view_all", group))
+                    "monitor": {"type": "library_view", "library": lib_key, "prefix": prefix}}, old_view)
+            pool_by_id[view_id][gen_key] = json.loads(json.dumps(view_gen))
+            wanted.append((view_id, group))
         # Suche (Richard 29.10.2026): ``config.json → search_slots`` N > 0 = Abschnitt mit Suchfeld,
         # Hinweis, „loeschen" und N festen Trefferplaetzen (stabile Kennungen → aufs Elgato ziehbar).
         # Darstellung und Kennung je Platz liefert der Monitor ``library_find`` aus dem Suchstand;
@@ -5651,12 +5659,22 @@ class DeckCoreService:
         if deck is not None:
             cats = [group] + extra_cats + [style_cat(s) for s in order]
             existing_cats = list(deck.get("categories") or [])
-            # Bekommt ein Stil ein Icon (oder ein anderes), wird sein Abschnitt an Ort und Stelle
-            # umbenannt — die Reihenfolge des Decks bleibt, kein leerer Alt-Abschnitt.
+            # Bekommt ein Stil ein Icon, ein anderes oder keines mehr, wird sein Abschnitt an Ort
+            # und Stelle umbenannt — die Reihenfolge des Decks bleibt, kein leerer Alt-Abschnitt.
+            # Bisheriger Name = Abschnitt des Stil-Wuerfels in DIESEM Deck (Codex R2 F08), sonst
+            # das blanke Label; einen Abschnitt, in dem fremde Tasten liegen, nie umbenennen.
+            dice_style = {prefix + "random_" + _slug(s): s for s in styles}
+            prev_cat = {dice_style[str(it.get("button") or "")]: str(it.get("category") or "")
+                        for it in deck["items"] if str(it.get("button") or "") in dice_style}
+            foreign_cats = {str(it.get("category") or "") for it in deck["items"]
+                            if not str(it.get("button") or "").startswith(prefix)}
             for s in styles:
-                old_name, new_name = style_label(s), style_cat(s)
-                if old_name != new_name and old_name in existing_cats and new_name not in existing_cats:
-                    existing_cats[existing_cats.index(old_name)] = new_name
+                new_name = style_cat(s)
+                for old_name in dict.fromkeys([prev_cat.get(s) or "", style_label(s)]):
+                    if (old_name and old_name != new_name and old_name in existing_cats
+                            and new_name not in existing_cats and old_name not in foreign_cats):
+                        existing_cats[existing_cats.index(old_name)] = new_name
+                        break
             if jb.config().get("sections_follow_library"):
                 # Opt-in (Richard 06.10.2026, TTS-Box): die Mediathek bestimmt die Reihenfolge
                 # der Abschnitte — Sammel-Abschnitte zuerst, dann die Stile in Katalogordnung;
