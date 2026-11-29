@@ -5,6 +5,7 @@ import { DECK_LAYOUT_DEF, resolveStyle, keyClass, groupDeckItems, resolveColor, 
 import { Clock, Gauge, Bar, Readout, FaderVU, fontStack, widgetFontSize } from './widgets.jsx'
 import { Glyph, isGlyph, glyphName, hasGlyph, suggestGlyphName } from './icons.jsx'
 import { CatalogDeck, catalogLabel } from './CatalogDeck.jsx'
+import { catalogRole, isHitMonitor } from './catalogRole.js'
 import './catalog.css'
 
 // Theme-Farb-Variablen für das Deck-Theme-Override: ein Deck mit eigenem Theme färbt beim Aktivieren das
@@ -1239,13 +1240,7 @@ export function TouchDeck() {
     .filter((g) => g.items.length)
   // Rolle einer Taste in der Kategorie-Ansicht (Praesentationsdaten, keine Host-Namen): Suchfeld, Hinweis,
   // Trefferzeile oder die ueberfluessige „Suche loeschen“-Taste (das Suchfeld loescht selbst).
-  const catalogKind = (it) => {
-    const m = monById[it.button] || {}, a = actionById[it.button] || {}
-    if (renderById[it.button] === 'search') return 'search'
-    if (m.type === 'library_find') return m.slot === 0 ? 'hint' : (Number(m.slot) > 0 ? 'hit' : '')
-    if (a.type === 'library_search' && a.mode === 'clear') return 'clear'
-    return ''
-  }
+  const catalogKind = (it) => catalogRole(monById[it.button], actionById[it.button], renderById[it.button])
 
   const size = Math.round((layout.button_size || 116) * scale) + 'px'
   const gridCols = (layout.cols > 0) ? `repeat(${layout.cols}, 1fr)` : `repeat(auto-fill, minmax(${size}, 1fr))`
@@ -1311,7 +1306,7 @@ export function TouchDeck() {
     // Graph-Verlaufsfenster in Sekunden: pro Kachel (opts.window) vor globalem Look-Default (_effLook.graphWindow).
     const gWin = isGraph ? (o.window > 0 ? o.window : (_effLook.graphWindow || 135)) : 0
     const findMon = monById[id] || {}
-    if (findMon.type === 'library_find' && Number(findMon.slot) > 0) {
+    if (isHitMonitor(findMon)) {
       // Trefferzeile der Mediathek-Suche: Titel gross, Herkunft darunter, leere Plaetze fehlen ganz.
       // Der Druck traegt den angezeigten Trefferstand (v.value) mit, wie jede Taste.
       if (!v.value) return null
