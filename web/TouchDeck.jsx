@@ -1,6 +1,7 @@
 import { useEffect, useState, useRef, useMemo, useCallback } from 'preact/hooks'
 import { getJSON, postJSON } from './api.js'
 import { useEventStream, usePageVisible } from './sse.js'
+import { startClientMetrics } from './clientMetrics.js'
 import { DECK_LAYOUT_DEF, resolveStyle, keyClass, groupDeckItems, resolveColor, accentVar, applyDeckLook, LOOK_DEFAULT } from './deckstyle.js'
 import { Clock, Gauge, Bar, Readout, FaderVU, fontStack, widgetFontSize } from './widgets.jsx'
 import { Glyph, isGlyph, glyphName, hasGlyph, suggestGlyphName } from './icons.jsx'
@@ -994,6 +995,7 @@ export function TouchDeck() {
     preloadDeckImages(d.buttons || [])
   }).catch(() => {})
 
+  useEffect(() => { startClientMetrics({ getPerf: perfMode }) }, [])   // Diagnose: 1 Meldung/Minute je Seite (clientMetrics.js)
   useEffect(() => {
     loadReg()
     getJSON('/api/streamdeck/resolved').then((d) => { _accumHist(histRef.current, tsRef.current, d.buttons || {}, Date.now()); setVis(d.buttons || {}) }).catch(() => {})

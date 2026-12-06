@@ -316,6 +316,16 @@ _CLIENT_EVENTS = ("abort", "ignored", "fire", "info")
 _CLIENT_REASONS = ("cancel", "leave", "move", "swipe", "pending", "contextmenu", "lostcapture",
                    "dragstart", "threshold")
 _CLIENT_POINTERS = ("touch", "mouse", "pen")
+# Client-Messung (event=metrics, web/clientMetrics.js): eigene Drossel, damit sie die Gesten-Meldungen
+# nie verdrängt; feste Zahlenfelder mit Bereich, sonst nichts. Eine Meldung je Seite und Minute.
+_CLIENT_METRICS_WINDOW_S = 60.0
+_CLIENT_METRICS_MAX_PER_WINDOW = 30
+_CLIENT_METRICS_FIELDS = (("up_s", 0, 10**8), ("vis_s", 0, 3600), ("heap_kb", 0, 10**8), ("nodes", 0, 10**7),
+                          ("anims", 0, 10**6), ("fps", 0, 1000), ("slow_frames", 0, 10**6),
+                          ("max_gap_ms", 0, 10**8), ("lt_n", 0, 10**6), ("lt_ms", 0, 10**8), ("lt_max", 0, 10**8),
+                          ("sse_msgs", 0, 10**8), ("sse_rc", 0, 10**6), ("vw", 0, 100000), ("vh", 0, 100000))
+_CLIENT_PERF_MODES = ("ultra", "full", "balanced", "eco")
+_CID_SAFE = re.compile(r"[^a-z0-9]")
 _BID_SAFE = re.compile(r"[^A-Za-z0-9_.:\-]")
 _SRC_SAFE = re.compile(r"[^a-z0-9_\-]")
 
@@ -1738,6 +1748,7 @@ class DeckCoreService:
         self._client_ev_lock = threading.Lock()
         self._client_ev_times: list[float] = []
         self._client_ev_dropped = 0
+        self._client_metrics_times: list[float] = []
         # ── Capability-Registry (Handler-Naht) ───────────────────────────────
         # action.type / monitor.type → Handler. Der Kern registriert die GENERISCHEN Handler;
         # eine Hülle ergänzt über _register_extra_handlers() ihre eigenen (z.B. Prozess-Steuerung).
@@ -4928,6 +4939,8 @@ class DeckCoreService:
         if not isinstance(raw, dict):
             return {"ok": False, "reason": "kein Objekt"}
         ev = str(raw.get("event") or "")
+        if ev == "metrics":
+            return self._client_metrics(raw)
         if ev not in _CLIENT_EVENTS:
             return {"ok": False, "reason": "unbekanntes Ereignis"}
         reason = str(raw.get("reason") or "")
@@ -4956,6 +4969,27 @@ class DeckCoreService:
         if dropped:
             fields["dropped_before"] = dropped
         log.info("deck client_event %s", " ".join(f"{k}={v}" for k, v in fields.items()))
+        return {"ok": True}
+
+    def _client_metrics(self, raw: dict) -> dict:
+        """Minütliche Client-Messung des Touch-Panels → EINE Logzeile ``deck client_metrics …``.
+        Nur die festen Zahlenfelder (mit Bereich), Seiten-Kennung und Leistungsstufe; eigene Drossel."""
+        fields = {"cid": _CID_SAFE.sub("", str(raw.get("cid") or "").lower())[:8] or "-"}
+        perf = str(raw.get("perf") or "")
+        if perf in _CLIENT_PERF_MODES:
+            fields["perf"] = perf
+        for key, lo, hi in _CLIENT_METRICS_FIELDS:
+            n = _clean_int(raw.get(key), lo, hi) if key in raw else None
+            if n is not None:
+                fields[key] = n
+        now = time.monotonic()
+        with self._client_ev_lock:
+            self._client_metrics_times = [t for t in self._client_metrics_times
+                                          if now - t < _CLIENT_METRICS_WINDOW_S]
+            if len(self._client_metrics_times) >= _CLIENT_METRICS_MAX_PER_WINDOW:
+                return {"ok": False, "reason": "gedrosselt"}
+            self._client_metrics_times.append(now)
+        log.info("deck client_metrics %s", " ".join(f"{k}={v}" for k, v in fields.items()))
         return {"ok": True}
 
     def _press(self, bid: str, variant: str = "short", shown: "str | None" = None) -> dict:

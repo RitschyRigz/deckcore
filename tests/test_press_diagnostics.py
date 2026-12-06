@@ -141,3 +141,28 @@ def test_router_client_event_route(tmp_path, caplog):
     assert c.post("/api/streamdeck/client_event", content=big,
                   headers={"content-type": "application/json"}).json()["ok"] is False
     assert len(_lines(caplog, "deck client_event ")) == 1
+
+
+def test_client_metrics_logs_fixed_numeric_fields_only(tmp_path, caplog):
+    svc, _ = _svc(tmp_path)
+    caplog.set_level(logging.INFO, logger="deckcore")
+    body = {"event": "metrics", "cid": "AB12/cd!", "perf": "full", "up_s": 3723, "vis_s": 60, "heap_kb": 12288,
+            "nodes": 459, "anims": 4, "fps": 58.6, "slow_frames": 12, "max_gap_ms": 184, "lt_n": 3, "lt_ms": 210,
+            "lt_max": 96, "sse_msgs": 640, "sse_rc": 1, "vw": 1280, "vh": 800,
+            "label": "freitext", "url": "http://x"}
+    assert svc.client_event(json.dumps(body).encode()) == {"ok": True}
+    assert _lines(caplog, "deck client_event ") == []
+    assert _lines(caplog, "deck client_metrics ")[0] == (
+        "deck client_metrics cid=ab12cd perf=full up_s=3723 vis_s=60 heap_kb=12288 nodes=459 anims=4 fps=59 "
+        "slow_frames=12 max_gap_ms=184 lt_n=3 lt_ms=210 lt_max=96 sse_msgs=640 sse_rc=1 vw=1280 vh=800")
+    svc.client_event(b'{"event":"metrics","perf":"turbo","fps":"NaN","nodes":-5}')
+    assert _lines(caplog, "deck client_metrics ")[1] == "deck client_metrics cid=- nodes=0"
+
+
+def test_client_metrics_has_own_throttle_and_never_blocks_gestures(tmp_path, caplog, monkeypatch):
+    svc, _ = _svc(tmp_path)
+    caplog.set_level(logging.INFO, logger="deckcore")
+    m = b'{"event":"metrics","cid":"a","fps":60}'
+    ok = [svc.client_event(m)["ok"] for _ in range(core._CLIENT_METRICS_MAX_PER_WINDOW + 2)]
+    assert ok.count(True) == core._CLIENT_METRICS_MAX_PER_WINDOW
+    assert svc.client_event(b'{"event":"abort","reason":"cancel","bid":"both"}') == {"ok": True}

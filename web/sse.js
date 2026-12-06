@@ -36,6 +36,10 @@ export function usePageVisible() {
 // Reconnect-Kaskade wie beim alten Singleton-Modell.
 const STALE_MS = 40000
 
+// Seitenweite Zähler für die Client-Messung (clientMetrics.js): Neuaufbauten der Verbindung seit dem
+// Laden und empfangene Topic-Nachrichten (wird je Messintervall zurückgesetzt). Nur Zahlen, keine Inhalte.
+export const sseStats = { reconnects: 0, messages: 0 }
+
 export function useEventStream(topics, handlers) {
   const hRef = useRef(handlers)
   hRef.current = handlers
@@ -60,6 +64,7 @@ export function useEventStream(topics, handlers) {
       for (const t of list) {
         es.addEventListener(t, (ev) => {
           beat()
+          sseStats.messages++
           let data
           try { data = JSON.parse(ev.data) } catch { return }
           const h = hRef.current && hRef.current[t]
@@ -73,6 +78,7 @@ export function useEventStream(topics, handlers) {
 
     const reconnect = () => {
       if (closed || reconnectTimer) return
+      sseStats.reconnects++
       try { es && es.close() } catch {}
       es = null
       const delay = Math.min(1000 * 2 ** retries, 15000)   // 1s, 2s, 4s, 8s … max 15s
