@@ -583,7 +583,7 @@ function DeckBar({ decks, active, defaultDeck, dfAvailable, onSelect, onReload }
   const cur = decks.find((d) => d.id === active) || decks[0] || {}
   const idx = decks.findIndex((d) => d.id === active)
   const regular = decks.filter((d) => !d.folder)
-  const folders = decks.filter((d) => d.folder)
+  const folders = decks.filter((d) => d.folder && !d.plugin)   // Plugin-Seiten gehoeren ihrem Button, nicht dieser Leiste
   const Tab = (d) => (
     <button key={d.id} title="Ziehen zum Sortieren · Klick zum Bearbeiten"
             class={'sd-deck-tab' + (d.id === active ? ' active' : '') + (dragId === d.id ? ' dragging' : '') + (overId === d.id && dragId && dragId !== d.id ? ' drag-over' : '')}
@@ -614,7 +614,8 @@ function DeckBar({ decks, active, defaultDeck, dfAvailable, onSelect, onReload }
       <div class="sd-deck-tools">
         <span class="muted" style="font-size:12px">Aktiv:</span>
         <b>{cur.label}</b> <code class="muted sd-deck-id">{cur.id}</code>
-        {cur.folder ? <span class="sd-deck-badge">📁 Ordner</span> : null}
+        {cur.plugin ? <span class="sd-deck-badge">🧩 Plugin-Seite — Einstellungen am Button</span> : cur.folder ? <span class="sd-deck-badge">📁 Ordner</span> : null}
+        {!cur.plugin && (<>
         <InlineEdit value={cur.label} title="Umbenennen" onSave={rename} />
         <InlineEdit value={cur.icon || '🎛'} title="Symbol ändern" trigger="🎨" onSave={setIcon} />
         <button class="sd-order-eye" title="nach vorn" disabled={idx <= 0} onClick={() => move(-1)}>◀</button>
@@ -634,6 +635,7 @@ function DeckBar({ decks, active, defaultDeck, dfAvailable, onSelect, onReload }
         {dfAvailable && <button class="btn ghost small" disabled={!!popBusy} onClick={() => populate('df')}
                 title="Dieses Deck mit allen DisplayFusion-Profil-Buttons füllen (additiv)">{popBusy === 'df' ? '…' : '🖥 DisplayFusion'}</button>}
         {popMsg && <span class={'msg small ' + (popMsg.ok ? 'ok' : 'err')}>{popMsg.t}</span>}
+        </>)}
       </div>
     </div>
   )
@@ -1045,7 +1047,7 @@ function DeckItemInspector({ deck, item, btn, options, onReload, onClose, onNavi
   if (!item) return <ItemInspector deck={deck} item={null} onReload={onReload} />
   if (btn && btn.generated) return <GeneratedInspector btn={btn} onReload={onReload} onClose={onClose} />
   // Schon ein Ordner-Öffnen-Button? Dann nicht nochmal „in Ordner umwandeln" anbieten.
-  const isFolderOpener = !!(btn && btn.action && btn.action.type === 'open_deck')
+  const isFolderOpener = !!(btn && btn.action && (btn.action.type === 'open_deck' || btn.action.type === 'plugin_page'))
   // Vorhandene Ordner (außer diesem Deck) → „verschieben in"-Auswahl. Funktioniert in BEIDEN Editoren
   // (auch auf „Frei anordnen"-Decks, wo Tile-Drag fürs Positionieren reserviert ist).
   const folders = (options.decks || []).filter((d) => d.folder && d.id !== deck.id)
@@ -1122,8 +1124,9 @@ function GeneratedInspector({ btn, onReload, onClose }) {
         Diese Taste legt <b>{owner}</b> selbst an: sie kommt und geht mit den Dateien und folgt den Einstellungen
         unten. Position, Aussehen und Inhalt werden dort für alle Tasten dieser Quelle eingestellt, nicht je Taste.
       </p>
-      <LibraryCard libKey={owner} onReload={onReload}
-                   fallback={<p class="muted sd-help" style="margin:8px 0 0">Diese Seite wird bei jedem Laden neu erzeugt und hat keine eigenen Einstellungen.</p>} />
+      <PluginSettings instKey={owner} onReload={onReload}
+                      fallback={<LibraryCard libKey={owner} onReload={onReload}
+                                             fallback={<p class="muted sd-help" style="margin:8px 0 0">Diese Seite wird bei jedem Laden neu erzeugt und hat keine eigenen Einstellungen.</p>} />} />
     </div>
   )
 }
@@ -2286,6 +2289,98 @@ const CARD_FIELD_LABELS = {
   deck_view: 'Deck-Sicht', recent_section: '„Neueste": Anzahl Titel', search_slots: 'Suche: Trefferplätze (0 = aus)',
   category_pick: 'Würfel je Kategorie', all_button: 'Würfel „alle Titel"', recent_exclude_styles: 'Nicht unter „Neueste"',
 }
+// Plugin-Einstellungen (Strang deck-plugins-20261207-01): generischer Schema-Renderer — der Server
+// nennt Gruppen und Felder (Typ, Grenzen, Auswahl), das Frontend kennt keine Plugin-Art. Speichert
+// direkt in die Instanz (gilt für jeden Button dieser Instanz), unabhängig vom Button-Speichern.
+function PluginSettings({ instKey, onReload, fallback }) {
+  const url = '/api/streamdeck/plugin/' + encodeURIComponent(instKey || '')
+  const [st, setSt] = useState(null)
+  const [draft, setDraft] = useState({})
+  const [open, setOpen] = useState({})
+  const [busy, setBusy] = useState(false)
+  const [msg, setMsg] = useState(null)
+  useEffect(() => {
+    setSt(null); setMsg(null)
+    if (!instKey) { setSt({ ok: false, reason: 'keine Instanz' }); return }
+    getJSON(url).then((c) => { setSt(c); setDraft(c.values || {}) })
+      .catch((e) => setSt({ ok: false, reason: String(e.message || e), missing: true }))
+  }, [instKey])
+  if (!st) return <p class="muted" style="margin-top:10px">Lade Einstellungen…</p>
+  if (!st.ok) return (st.missing && fallback) || fallback || <p class="sd-int-status off" style="margin-top:10px">🔴 {st.reason}</p>
+  const vals = st.values || {}
+  const set = (k, v) => setDraft((d) => ({ ...d, [k]: v }))
+  const changed = {}
+  Object.keys(draft).forEach((k) => { if (JSON.stringify(draft[k]) !== JSON.stringify(vals[k])) changed[k] = draft[k] })
+  const dirty = Object.keys(changed).length > 0
+  const save = () => {
+    setBusy(true); setMsg(null)
+    postJSON(url, changed)
+      .then((c) => { setSt(c); setDraft(c.values || {}); setMsg({ ok: true, t: `✓ gespeichert · ${c.buttons} Tasten auf der Seite` }); onReload && onReload() })
+      .catch((e) => setMsg({ ok: false, t: String(e.message || e) })).then(() => setBusy(false))
+  }
+  const pickFolder = async (fid) => {
+    try {
+      const r = await postJSON('/api/streamdeck/pick_folder', {})
+      if (r && r.ok && r.path) set(fid, r.path)
+    } catch (_) { /* Auswahl abgebrochen */ }
+  }
+  const pickFile = async (fid) => {
+    try {
+      const r = await postJSON('/api/streamdeck/pick_file', {})
+      if (r && r.ok && r.path) set(fid, r.path)
+    } catch (_) { /* Auswahl abgebrochen */ }
+  }
+  const control = (f) => {
+    const v = draft[f.id]
+    if (f.type === 'bool') return <input type="checkbox" checked={!!v} onChange={(e) => set(f.id, e.currentTarget.checked)} />
+    if (f.type === 'number') return <input class="sd-int-num" type="number" min={f.min} max={f.max} step={f.step || 1} value={v}
+      onInput={(e) => set(f.id, Number(e.currentTarget.value) || 0)} />
+    if (f.type === 'select') return <select class="sd-pool-cat" value={v} onChange={(e) => set(f.id, e.currentTarget.value)}>
+      {(f.options || []).map((x) => <option value={x.id}>{x.label}</option>)}</select>
+    if (f.type === 'multi') {
+      const cur = Array.isArray(v) ? v : []
+      return <span class="sd-int-cols" style="flex:1">{(f.options || []).map((o) => (
+        <label key={o.id} class="sd-int-chk"><input type="checkbox" checked={cur.includes(o.id)}
+          onChange={() => set(f.id, cur.includes(o.id) ? cur.filter((x) => x !== o.id) : [...cur, o.id])} /> {o.label}</label>))}</span>
+    }
+    const pick = f.type === 'folder' ? pickFolder : f.type === 'file' ? pickFile : null
+    return <span class="sd-inline" style="flex:1;gap:6px">
+      <input class="reward-input" style="flex:1" value={v == null ? '' : v} onInput={(e) => set(f.id, e.currentTarget.value)} />
+      {pick && <button class="btn ghost small" onClick={() => pick(f.id)}>{f.type === 'folder' ? '📂 wählen' : '📄 wählen'}</button>}
+    </span>
+  }
+  return (
+    <div class="sd-int-grp" style="margin-top:12px">
+      <div class="sd-int-grp-h">
+        <span>🧩 {st.icon} {st.label} <span class="muted">— {st.page ? 'Seite' : 'Ordner-Seite (vor dem Umzug)'} „{st.deck_id || '—'}" · {st.buttons} Tasten · gilt für jeden Button dieser Instanz</span></span>
+      </div>
+      {(st.groups || []).map((g) => {
+        const fs = (st.fields || []).filter((f) => f.group === g.id)
+        if (!fs.length) return null
+        const shown = g.collapsed ? !!open[g.id] : true
+        return (
+          <div key={g.id} style="margin-top:10px">
+            <div class="sd-block-h" style="cursor:pointer" onClick={() => g.collapsed && setOpen((o) => ({ ...o, [g.id]: !o[g.id] }))}>
+              <b>{g.collapsed ? (shown ? '▾ ' : '▸ ') : ''}{g.label}</b>{g.help && <span class="muted" style="font-weight:400;font-size:12px"> — {g.help}</span>}
+            </div>
+            {shown && fs.map((f) => (
+              <div key={f.id} class="sd-int-gen" style="margin-top:8px" title={f.help || ''}>
+                <span class="muted" style="font-size:12px;min-width:190px">{f.label}:</span>
+                {control(f)}
+              </div>
+            ))}
+          </div>
+        )
+      })}
+      <div class="sd-int-gen" style="margin-top:12px;border-top:0.5px solid var(--line);padding-top:10px">
+        <button class="btn small" disabled={busy || !dirty} onClick={save}>{busy ? '… speichere' : '💾 Einstellungen speichern'}</button>
+        <span class="muted" style="font-size:12px">Titel kommen und gehen mit den Dateien im Ordner; Favoriten per Langdruck am Deck.</span>
+        {msg && <span class={'msg small ' + (msg.ok ? 'ok' : 'err')}>{msg.t}</span>}
+      </div>
+    </div>
+  )
+}
+
 function LibraryCard({ libKey, onReload, fallback }) {
   const url = '/api/streamdeck/library/' + encodeURIComponent(libKey) + '/config'
   const [card, setCard] = useState(null)
@@ -3163,8 +3258,23 @@ function ActionEditor({ action, options, onChange, replace, onPicked, title = '�
       <p class="sd-block-h">{title} <span class="muted">{hint}</span></p>
       <div class="reward-row">
         <span class="muted conn-label">Typ</span>
-        <select class="reward-input" value={t} onChange={(e) => replace({ type: e.currentTarget.value })}>
-          {(options.action_types || []).map((k) => <option value={k}>{ACTION_LABELS[k] || k}</option>)}
+        <select class="reward-input" value={t === 'plugin_page' ? 'plugin_page:' + (action.plugin || '') : t}
+                onChange={(e) => {
+                  const v = e.currentTarget.value
+                  if (v.startsWith('plugin_page:')) {
+                    const kind = v.slice('plugin_page:'.length)
+                    const p = (options.plugins || []).find((x) => x.kind === kind) || {}
+                    const inst = ((p.instances || [])[0] || {}).id || ''
+                    replace({ type: 'plugin_page', plugin: kind, instance: inst, mode: 'replace' })
+                  } else replace({ type: v })
+                }}>
+          {(options.plugins || []).length > 0 && (
+            <optgroup label="🧩 Plugins — ein Button öffnet die Seite, Einstellungen darunter">
+              {(options.plugins || []).map((p) => <option value={'plugin_page:' + p.kind}>{(p.icon || '🧩') + ' ' + p.label}</option>)}
+            </optgroup>)}
+          <optgroup label="Aktionen">
+            {(options.action_types || []).filter((k) => k !== 'plugin_page').map((k) => <option value={k}>{ACTION_LABELS[k] || k}</option>)}
+          </optgroup>
         </select>
       </div>
       {t === 'multi' && (() => {
@@ -3261,6 +3371,35 @@ function ActionEditor({ action, options, onChange, replace, onPicked, title = '�
           )}
         </>
       )}
+      {t === 'plugin_page' && (() => {
+        const p = (options.plugins || []).find((x) => x.kind === action.plugin) || { instances: [] }
+        const insts = p.instances || []
+        const inst = action.instance || (insts[0] || {}).id || ''
+        return (
+          <>
+            {insts.length > 1 && (
+              <div class="reward-row">
+                <span class="muted conn-label">Instanz</span>
+                <select class="reward-input" value={inst} onChange={(e) => onChange({ instance: e.currentTarget.value })}>
+                  {insts.map((i) => <option value={i.id}>{(i.icon || '') + ' ' + i.label}</option>)}
+                </select>
+              </div>)}
+            <div class="reward-row">
+              <span class="muted conn-label">Nach einer Aktion</span>
+              <select class="so-delay"
+                      value={action.close_on_action === true ? 'back' : action.close_on_action === false ? 'stay' : 'auto'}
+                      onChange={(e) => { const v = e.currentTarget.value; onChange({ close_on_action: v === 'auto' ? undefined : (v === 'back') }) }}>
+                <option value="auto">Standard (bleibt offen)</option>
+                <option value="back">↩ direkt zurück zum Deck</option>
+                <option value="stay">📌 offen bleiben (bis „‹ Zurück")</option>
+              </select>
+            </div>
+            <p class="muted sd-help">Öffnet die Seite des Plugins. Die Werkzeugleiste (Stop, Suche …) lässt die Seite immer offen.
+              Die Einstellungen unten gehören der Instanz und gelten für jeden Button, der sie öffnet.</p>
+            <PluginSettings instKey={inst} />
+          </>
+        )
+      })()}
       {t === 'open_deck' && (
         <>
           <div class="reward-row">

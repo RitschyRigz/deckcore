@@ -32,6 +32,10 @@ import './deck.css'   // geteilte Deck-CSS (Editor .sd-* + Touch .t-*) — alle 
 // Host-Hülle ihre EIGENE Navigation ausblendet (Kern bleibt host-agnostisch). Zurück per Wisch von
 // oben nach unten (oder Escape). Die Ordner-Navigation (.t-nav) bleibt im Vollbild nutzbar.
 
+// PLUGIN-BUTTON (plugin_page, Strang deck-plugins-20261207-01): oeffnet die Seite seiner Instanz wie ein
+// Ordner. Das Ziel (``action.deck``) loest der Server beim Ausliefern der Registry auf.
+const openerTarget = (a) => (a && (a.type === 'open_deck' || a.type === 'plugin_page') && a.deck) ? a.deck : ''
+
 // Bild-Vorladung: alle State-Icons des Pools einmal in den Browser-Cache holen → kein Flackern.
 const _preloadedIcons = new Set()
 function preloadDeckImages(poolButtons) {
@@ -817,7 +821,7 @@ function RadialMenu({ deck, vis, actionById, optsById, defSkin, anchor, onTap, o
           const id = it.button
           const v = vis[id] || {}
           const o = (optsById && optsById[id]) || {}
-          const folder = (actionById[id] || {}).type === 'open_deck'
+          const folder = !!openerTarget(actionById[id])
           // Wie im Hauptdeck/Editor: Tasten OHNE Bild sind flache Kacheln mit Akzent-Glow + Kachel-Stil (s-<skin>)
           // statt eines flachen Vollfarb-Hintergrunds. So sehen Radial-Buttons identisch zur Vorschau aus.
           const skin = o.skin || defSkin || 'brackets'
@@ -1176,7 +1180,7 @@ export function TouchDeck() {
     buzz()                                               // bestätigter Tap → kurzer Haptik-Puls (falls aktiviert)
     const isLong = variant === 'long'
     const a = (isLong ? longById[id] : actionById[id]) || {}
-    if (a.type === 'open_deck' && a.deck) {
+    if (openerTarget(a)) {
       navigationRef.current++; setPressError('')
       if ((a.mode || 'replace') === 'radial') {
         const el = evt && evt.currentTarget
@@ -1286,7 +1290,7 @@ export function TouchDeck() {
       : (spanned ? `;grid-column:span ${w};grid-row:span ${h}` : '')
     const v = vis[id] || {}
     const eff = resolveStyle(it.style, layout)
-    const folder = (actionById[id] || {}).type === 'open_deck'
+    const folder = !!openerTarget(actionById[id])
     const render = renderById[id]
     const isGraph = render === 'graph'
     const isGauge = render === 'gauge'

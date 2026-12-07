@@ -310,6 +310,25 @@ def build_streamdeck_router(
             raise HTTPException(status_code=code, detail=str(res.get("reason") or "invalid"))
         return JSONResponse(res)
 
+    # ── Plugin-Buttons (Strang deck-plugins-20261207-01): Einstellungen je Instanz als Schema ──
+    @r.get("/api/streamdeck/plugin/{key}")
+    def streamdeck_plugin_settings(key: str, request: Request) -> JSONResponse:
+        """Einstellungen einer Plugin-Instanz: {key, kind, deck_id, groups, fields, values}."""
+        res = get_service(request).plugin_settings(key)
+        if not res.get("ok"):
+            raise HTTPException(status_code=404, detail=str(res.get("reason") or "unknown_plugin"))
+        return JSONResponse(res)
+
+    @r.post("/api/streamdeck/plugin/{key}")
+    async def streamdeck_plugin_settings_set(key: str, request: Request, body: dict = Body(default={})) -> JSONResponse:
+        """Einstellungen einer Plugin-Instanz speichern (nur angebotene Felder).
+        Zweiter Host: ``cockpit/main.py`` (jede deckcore-Route in BEIDE Hosts)."""
+        res = await asyncio.to_thread(get_service(request).set_plugin_settings, key, body or {})
+        if not res.get("ok"):
+            code = 404 if res.get("reason") in ("not_a_plugin", "unknown_library") else 400
+            raise HTTPException(status_code=code, detail=str(res.get("reason") or "invalid"))
+        return JSONResponse(res)
+
     # ── Jukebox (Soundbibliothek + Audio-Player) ───────────────────────────────────────────
     @r.get("/api/jukebox/status")
     def jukebox_status(request: Request) -> JSONResponse:

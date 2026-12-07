@@ -1843,6 +1843,7 @@ class DeckCoreService:
         A("http", self._act_http_action)
         A("obs", self._act_obs)
         A("open_deck", self._act_open_deck)
+        A("plugin_page", self._act_plugin_page)      # Plugin-Button: oeffnet die Seite seiner Instanz (Navigation im Panel)
         A("wavelink", self._act_wavelink)
         A("winaudio", self._act_winaudio)
         A("app_audio", self._act_app_audio)
@@ -2931,6 +2932,8 @@ class DeckCoreService:
 
         # Selbstheilung: tote „Ordner öffnen"-Buttons (Ziel-Deck gelöscht) aus Pool + Decks räumen.
         pruned = self._prune_dangling_openers()
+        # Plugin-Seiten leben nicht in der Datei: nach jedem (Neu-)Laden aus ihren Instanzen herstellen.
+        self._restore_plugin_pages()
 
         if seeded or migrated or seeded_placed or pruned or not self._file.exists():
             self._save()
@@ -2990,6 +2993,8 @@ class DeckCoreService:
 
         decks = []
         for d in self._decks:
+            if d.get("plugin"):
+                continue    # Plugin-Seite: Wahrheit ist die Instanz-Config (``page``), nicht diese Datei
             if strip and any(not kept(it.get("button")) for it in d.get("items") or []):
                 d = dict(d)
                 d["items"] = [it for it in d["items"] if kept(it.get("button"))]
@@ -3004,6 +3009,7 @@ class DeckCoreService:
         if self._save_deferred:
             self._save_pending = True    # Bereitschaftsschritt: einmal am Ende schreiben
             return
+        self._sync_plugin_pages()
         try:
             self._runtime.mkdir(parents=True, exist_ok=True)
             payload = json.dumps(self._persisted_state(), ensure_ascii=False, indent=2)
@@ -3179,6 +3185,8 @@ class DeckCoreService:
                "icon": str(d.get("icon") or "🎛"), "folder": bool(d.get("folder")),
                "layout": self._sanitize_layout(d.get("layout") or {}, _LAYOUT_DEFAULT),
                "categories": cats, "items": items}
+        if d.get("plugin"):
+            out["plugin"] = str(d["plugin"])
         # Interaktives Auto-Deck (z.B. „audio_mixer") + dessen Ausblend-Liste (procnames) erhalten —
         # sonst strippt der Sanitizer beim Laden den Deck-Typ und es wird ein normales (leeres) Deck.
         if d.get("auto"):
@@ -3259,6 +3267,9 @@ class DeckCoreService:
                 out.append(cur)
             else:
                 out.append(self._fresh_deck(did, label, icon, bool(d.get("folder"))))
+        # Plugin-Seiten stehen nicht in der Ordner-Liste des Editors: sie bleiben, auch wenn die
+        # gesendete Liste sie nicht nennt (ihr Button gehoert der Instanz, nicht dem Deck-Manager).
+        out += [d for d in self._decks if d.get("plugin") and d["id"] not in seen]
         self._decks = self._ensure_default_deck(out)
         self._save(); self._publish_cfg()
         return {"ok": True, "decks": self.decks()}
@@ -3409,6 +3420,8 @@ class DeckCoreService:
             return {"ok": False, "reason": "cannot_delete_default"}
         if not self._deck(deck_id):
             return {"ok": False, "reason": "unknown_deck"}
+        if (self._deck(deck_id) or {}).get("plugin"):
+            return {"ok": False, "reason": "plugin_page"}   # gehoert der Plugin-Instanz, nicht dem Deck-Manager
         self._decks = [d for d in self._decks if d["id"] != deck_id]
         removed_openers = self._prune_dangling_openers()   # Kaskade: tote Öffnen-Buttons mitlöschen
         self._save(); self._publish_cfg()
@@ -4868,6 +4881,10 @@ class DeckCoreService:
             g = self._generated_owner(b.get("id"))
             if g:
                 b["generated"] = g   # nur im Speicher, vom Erzeuger abgeleitet (Editor: keine Palette)
+            for k in ("action", "long_action"):
+                a = b.get(k)
+                if isinstance(a, dict) and a.get("type") == "plugin_page":
+                    a["deck"] = self._plugin_target(a)   # Navigationsziel fuers Panel (nur Ausgabe)
         return {"buttons": buttons, "options": self.options(),
                 "tick_seconds": round(self._tick, 2),
                 "tick_min": _TICK_MIN, "tick_max": _TICK_MAX,
@@ -6035,7 +6052,7 @@ class DeckCoreService:
                          meta_prefix: str = "_jukebox", action_type: str = "",
                          monitor_type: str = "", fallback_label: str = "",
                          fallback_icon: str = "🎵", description: str = "",
-                         picks: "Optional[Sequence[str]]" = None) -> None:
+                         picks: "Optional[Sequence[str]]" = None, plugin: str = "") -> None:
         """Mediathek beim Ordnerwaechter anmelden. ``get_instance()`` liefert die Instanz
         (``deckcore.jukebox.Jukebox`` oder kompatibel), ``populate(deck_id)`` leitet die
         Tasten ab (typisch ein ``functools.partial`` auf ``populate_library``); ``prefix``/
@@ -6050,7 +6067,12 @@ class DeckCoreService:
 
         ``picks``: Auswahlarten, die der Kategorie-Wuerfel dieser Mediathek kann (Karte bietet
         genau diese an, Codex R4 F05). Ohne Angabe die der deckcore-Jukebox (``jukebox.PICKS``);
-        ein Host mit eigener Auswahl (z. B. ``rotate``) nennt seine vollstaendige Liste."""
+        ein Host mit eigener Auswahl (z. B. ``rotate``) nennt seine vollstaendige Liste.
+
+        ``plugin``: Art eines Plugin-Buttons (z. B. ``jukebox``). Die Mediathek ist dann eine
+        Instanz dieser Art: ein Button vom Typ ``plugin_page`` oeffnet ihre Seite, ihre
+        Einstellungen stehen am Button (``plugin_settings``), und ihre Seite lebt nur im Speicher,
+        sobald die Instanz-Config ein ``page`` traegt (Strang deck-plugins-20261207-01)."""
         entry = self._libraries.get(key) or {}
         if picks:
             pick_list = tuple(dict.fromkeys(str(p).strip().lower() for p in picks if str(p).strip()))
@@ -6063,11 +6085,14 @@ class DeckCoreService:
                                 "prefix": str(prefix), "meta_prefix": str(meta_prefix),
                                 "action_type": str(action_type or ""), "monitor_type": str(monitor_type or ""),
                                 "fallback_label": str(fallback_label or key), "fallback_icon": str(fallback_icon or "🎵"),
-                                "description": str(description or ""), "picks": pick_list}
+                                "description": str(description or ""), "picks": pick_list,
+                                "plugin": str(plugin or "").strip()}
         self.register_generated_prefix(str(prefix), key)
         self._pass_scan_gate(self._libraries[key])
         if action_type:
             self._register_library_integration(key)
+        if self._libraries[key]["plugin"]:
+            self._ensure_plugin_page(key)
         if self._watchers_started and self._loop is not None and (task is None or task.done()):
             self._libraries[key]["task"] = asyncio.create_task(self._library_watch_loop(key))
 
@@ -6281,6 +6306,270 @@ class DeckCoreService:
         out = self.library_card(key)
         out["populate"] = {k: res.get(k) for k in ("ok", "reason", "buttons", "removed") if k in res}
         return out
+
+    # ── Plugin-Buttons (Strang deck-plugins-20261207-01, Richard 07.12.2026) ─────────────────────
+    # Eine Mediathek mit ``plugin``-Art ist eine Instanz: EIN Button (``plugin_page``) oeffnet ihre
+    # Seite, ihre Einstellungen stehen am Button. Die Seite lebt nur im Speicher, sobald die
+    # Instanz-Config ein ``page`` traegt (Name, Symbol, Layout, Abschnittsfolge, optional Theme);
+    # Aenderungen an der Seite (Editor-Layout, Abschnitte) schreibt ``_save`` dorthin zurueck.
+    # Ohne ``page`` bleibt die gespeicherte Ordner-Seite (Altstand vor dem Datenschritt) das Ziel.
+    PLUGIN_PAGE_KEYS = ("label", "icon", "layout", "categories", "theme")
+    PLUGIN_TECH_FIELDS = (("audio_device", "text", "Audio-Gerät (Name oder Teil davon)"),
+                          ("mpv_path", "file", "mpv-Pfad (leer = automatisch)"))
+
+    def _plugin_libs(self, kind: str = "") -> list[str]:
+        """Mediathek-Schluessel mit Plugin-Art (in Anmeldereihenfolge), optional nur einer Art."""
+        return [k for k, e in self._libraries.items()
+                if e.get("plugin") and (not kind or e.get("plugin") == kind)]
+
+    def _plugin_page_spec(self, key: str) -> Optional[dict]:
+        """Seiten-Deck einer Instanz aus ihrer Config (``deck_id`` + ``page``), sonst None."""
+        entry = self._libraries.get(str(key or "")) or {}
+        if not entry.get("plugin"):
+            return None
+        try:
+            cfg = entry["get"]().config() or {}
+        except Exception:  # noqa: BLE001
+            return None
+        page, did = cfg.get("page"), str(cfg.get("deck_id") or "").strip()
+        if not isinstance(page, dict) or not did:
+            return None
+        meta = self._library_meta(key)
+        raw = {"id": did, "label": str(page.get("label") or "").strip() or (meta["icon"] + " " + meta["label"]).strip(),
+               "icon": str(page.get("icon") or "").strip() or meta["icon"], "folder": True,
+               "layout": page.get("layout") or {}, "categories": page.get("categories") or [], "items": []}
+        if isinstance(page.get("theme"), dict):
+            raw["theme"] = page["theme"]
+        deck = self._sanitize_deck(raw, set())
+        if deck is None:
+            return None
+        deck["id"] = did
+        deck["plugin"] = str(key)
+        return deck
+
+    def _ensure_plugin_page(self, key: str) -> bool:
+        """Plugin-Seite einer Instanz im Speicher herstellen. Eine gespeicherte Ordner-Seite gleicher
+        ID (Altstand) wird ersetzt, ihre erzeugten Tasten bleiben; eine schon vorhandene Plugin-Seite
+        ist die laufende Wahrheit und bleibt unberuehrt. True = etwas geaendert."""
+        spec = self._plugin_page_spec(key)
+        if spec is None:
+            return False
+        cur = self._deck(spec["id"])
+        if cur is not None and cur.get("plugin") == str(key):
+            return False
+        if cur is not None:
+            spec["items"] = list(cur.get("items") or [])
+            self._decks[self._decks.index(cur)] = spec
+        else:
+            self._decks.append(spec)
+        return True
+
+    def _restore_plugin_pages(self) -> None:
+        for key in self._plugin_libs():
+            self._ensure_plugin_page(key)
+
+    def _plugin_page_values(self, deck: dict) -> dict:
+        page = {"label": deck.get("label"), "icon": deck.get("icon"),
+                "layout": dict(deck.get("layout") or {}), "categories": list(deck.get("categories") or [])}
+        if isinstance(deck.get("theme"), dict):
+            page["theme"] = deck["theme"]
+        return page
+
+    def _sync_plugin_pages(self) -> None:
+        """Plugin-Seiten in ihre Instanz-Config zurueckschreiben (nur bei Aenderung)."""
+        for d in self._decks:
+            entry = self._libraries.get(str(d.get("plugin") or ""))
+            if not entry:
+                continue
+            try:
+                lib = entry["get"]()
+                page = self._plugin_page_values(d)
+                if (lib.config() or {}).get("page") != page:
+                    lib.set_config(page=page)
+            except Exception as e:  # noqa: BLE001 - eine Instanz ohne Config bremst das Speichern nicht
+                log.warning("Plugin-Seite %s nicht zurueckgeschrieben: %s", d.get("id"), e)
+
+    def adopt_plugin_page(self, key: str) -> dict:
+        """Altstand umwandeln (Datenschritt, Import alter Sicherungen): die gespeicherte Ordner-Seite
+        der Instanz wird ihre Plugin-Seite (Werte in die Instanz-Config), und jeder Ordner-Oeffner auf
+        diese Seite wird ein Plugin-Button derselben Art und Instanz (Modus und Schliessen-Verhalten
+        bleiben). Idempotent; speichert."""
+        entry = self._libraries.get(str(key or "")) or {}
+        kind = str(entry.get("plugin") or "")
+        if not kind:
+            return {"ok": False, "reason": "not_a_plugin"}
+        lib = entry["get"]()
+        did = str((lib.config() or {}).get("deck_id") or "")
+        deck = self._deck(did) if did else None
+        if deck is None:
+            return {"ok": False, "reason": "no_page"}
+        page_written = False
+        if not deck.get("plugin"):
+            lib.set_config(page=self._plugin_page_values(deck))
+            page_written = True
+            self._ensure_plugin_page(key)
+        openers = 0
+        for b in self._buttons:
+            for k in ("action", "long_action"):
+                a = b.get(k)
+                if isinstance(a, dict) and a.get("type") == "open_deck" and str(a.get("deck") or "") == did:
+                    keep = {f: a[f] for f in ("mode", "close_on_action") if f in a}
+                    b[k] = {"type": "plugin_page", "plugin": kind, "instance": str(key), **keep}
+                    openers += 1
+        self._save(); self._schedule_recompute(); self._publish_cfg()
+        return {"ok": True, "page_written": page_written, "openers": openers, "deck": did}
+
+    def plugins(self) -> list[dict]:
+        """Plugin-Arten mit Instanzen fuer den Editor: Typ-Auswahl und Seitenziel."""
+        out: dict[str, dict] = {}
+        for key in self._plugin_libs():
+            entry = self._libraries[key]
+            meta = self._library_meta(key)
+            kind = str(entry["plugin"])
+            spec = out.setdefault(kind, {"kind": kind, "label": meta["label"], "icon": meta["icon"], "instances": []})
+            did = meta["deck_id"]
+            deck = self._deck(did) if did else None
+            spec["instances"].append({"id": key, "label": meta["label"], "icon": meta["icon"], "deck": did,
+                                      "page": bool(deck and deck.get("plugin") == key),
+                                      "reachable": deck is not None})
+        return list(out.values())
+
+    def _plugin_instance(self, action: dict) -> str:
+        """Instanz eines Plugin-Buttons: die genannte, sonst die erste ihrer Art."""
+        a = action or {}
+        kind, inst = str(a.get("plugin") or ""), str(a.get("instance") or "")
+        if inst and (self._libraries.get(inst) or {}).get("plugin") == kind:
+            return inst
+        libs = self._plugin_libs(kind)
+        return libs[0] if libs else ""
+
+    def _plugin_target(self, action: dict) -> str:
+        """Seiten-ID, die ein Plugin-Button oeffnet ("" = keine erreichbare Seite)."""
+        key = self._plugin_instance(action)
+        if not key:
+            return ""
+        did = self._library_meta(key)["deck_id"]
+        return did if did and self._deck(did) is not None else ""
+
+    def _act_plugin_page(self, action: dict, btn: dict) -> dict:
+        # Wie „Ordner": die Navigation macht das Panel (Ziel aus der Registry), serverseitig ein
+        # No-op-Erfolg, damit ein Druck von reiner Hardware ehrlich quittiert wird.
+        target = self._plugin_target(action)
+        if not target:
+            return {"success": False, "message": "Plugin ohne erreichbare Seite"}
+        return {"success": True, "message": f"Plugin-Seite: {target}"}
+
+    def plugin_settings(self, key: str) -> dict:
+        """Einstellungen einer Instanz als Schema (Gruppen, Felder) mit Werten. Die Inhalts-Felder
+        sind die der Mediathek-Karte (eine Wahrheit), dazu Quelle, Seite und Technik."""
+        key = str(key or "")
+        entry = self._libraries.get(key) or {}
+        if not entry.get("plugin"):
+            return {"ok": False, "reason": "not_a_plugin"}
+        card = self.library_card(key)
+        if not card.get("ok"):
+            return card
+        lib = entry["get"]()
+        try:
+            cfg = lib.config() or {}
+        except Exception:  # noqa: BLE001
+            cfg = {}
+        o = card["options"]
+        fields: list[dict] = [
+            {"id": "library_dir", "group": "source", "type": "folder", "label": "Ordner der Dateien",
+             "help": "Der Ordner ist die Wahrheit: Datei rein = Titel da, Datei raus = weg. Unterordner = Kategorien."}]
+        content = {
+            "deck_view": {"type": "select", "label": "Ansicht", "options": o["deck_view"]},
+            "recent_section": {"type": "number", "label": "„Neueste\": Anzahl Titel", "min": 0, "max": o["recent_max"]},
+            "search_slots": {"type": "number", "label": "Suche: Trefferplätze (0 = aus)", "min": 0, "max": o["search_max"]},
+            "category_pick": {"type": "select", "label": "Würfel je Kategorie", "options": o["category_pick"]},
+            "all_button": {"type": "bool", "label": "Würfel „alle Titel\""},
+            "recent_exclude_styles": {"type": "multi", "label": "Nicht unter „Neueste\"", "options": o["styles"]},
+        }
+        fields += [{"id": f, "group": "content", **content[f]} for f in card["fields"] if f in content]
+        did = card["deck_id"]
+        deck = self._deck(did) if did else None
+        if deck is not None:
+            fields += [{"id": "page_label", "group": "page", "type": "text", "label": "Name der Seite"},
+                       {"id": "page_icon", "group": "page", "type": "text", "label": "Symbol der Seite"}]
+            for k, (lo, hi) in _LAYOUT_BOUNDS.items():
+                fields.append({"id": "layout." + k, "group": "page", "type": "number",
+                               "label": self.PLUGIN_LAYOUT_LABELS.get(k, k), "min": lo, "max": hi,
+                               "step": 0.05 if k == "font_scale" else 1})
+            for k in _LAYOUT_BOOLS:
+                if k != "free":
+                    fields.append({"id": "layout." + k, "group": "page", "type": "bool",
+                                   "label": self.PLUGIN_LAYOUT_LABELS.get(k, k)})
+            fields.append({"id": "layout.label_pos", "group": "page", "type": "select",
+                           "label": self.PLUGIN_LAYOUT_LABELS["label_pos"],
+                           "options": [{"id": "bottom", "label": "unten"}, {"id": "top", "label": "oben"}]})
+        for f, typ, label in self.PLUGIN_TECH_FIELDS:
+            if f in cfg:
+                fields.append({"id": f, "group": "tech", "type": typ, "label": label})
+        values = {"library_dir": str(cfg.get("library_dir") or ""), **card["values"]}
+        for f, _t, _l in self.PLUGIN_TECH_FIELDS:
+            if f in cfg:
+                values[f] = str(cfg.get(f) or "")
+        if deck is not None:
+            values["page_label"] = deck.get("label") or ""
+            values["page_icon"] = deck.get("icon") or ""
+            for k, v in (deck.get("layout") or {}).items():
+                if k != "free":
+                    values["layout." + k] = v
+        return {"ok": True, "key": key, "kind": entry["plugin"], "label": card["label"], "icon": card["icon"],
+                "deck_id": did, "page": bool(deck and deck.get("plugin") == key), "buttons": card["buttons"],
+                "groups": [{"id": "source", "label": "Quelle"}, {"id": "content", "label": "Inhalt"},
+                           {"id": "page", "label": "Seite (Design)",
+                            "help": "Größe, Abstand und Spalten gelten für diese Seite. Farben und Kachel-Stil "
+                                    "kommen beim Öffnen vom Hauptdeck."},
+                           {"id": "tech", "label": "Technik", "collapsed": True}],
+                "fields": fields, "values": values}
+
+    PLUGIN_LAYOUT_LABELS = {"cols": "Spalten (0 = automatisch)", "button_size": "Kachelgröße (px)",
+                            "gap": "Abstand (px)", "font_scale": "Schriftgröße", "show_label": "Name anzeigen",
+                            "show_title": "Titel anzeigen", "frame": "Rahmen",
+                            "show_category_titles": "Kategorie-Überschriften", "label_pos": "Name-Position"}
+
+    def set_plugin_settings(self, key: str, values: dict) -> dict:
+        """Einstellungen einer Instanz schreiben: nur angebotene Felder. Inhalt ueber die Karte
+        (dieselbe Pruefung), Quelle/Technik in die Instanz-Config, Seite in ihr Deck (das
+        ``_save`` in die Config zurueckschreibt). Danach die Tasten neu ableiten."""
+        cur = self.plugin_settings(key)
+        if not cur.get("ok"):
+            return cur
+        values = values if isinstance(values, dict) else {}
+        offered = {f["id"]: f for f in cur["fields"]}
+        unknown = [k for k in values if k not in offered]
+        if unknown:
+            return {"ok": False, "reason": "unknown_fields:" + ",".join(sorted(unknown))}
+        entry = self._libraries[str(key)]
+        lib = entry["get"]()
+        card_vals = {k: v for k, v in values.items() if offered[k]["group"] == "content"}
+        cfg_patch = {k: str(v or "").strip() for k, v in values.items() if offered[k]["group"] in ("source", "tech")}
+        page_vals = {k: v for k, v in values.items() if offered[k]["group"] == "page"}
+        if "library_dir" in cfg_patch and not cfg_patch["library_dir"]:
+            return {"ok": False, "reason": "invalid_value: Ordner leer"}
+        if card_vals:
+            res = self.set_library_card(key, card_vals)
+            if not res.get("ok"):
+                return res
+        if page_vals:
+            deck = self._deck(cur["deck_id"])
+            if "page_label" in page_vals:
+                deck["label"] = str(page_vals["page_label"] or "").strip() or deck["label"]
+            if "page_icon" in page_vals:
+                deck["icon"] = str(page_vals["page_icon"] or "").strip() or deck["icon"]
+            lay = {k.split(".", 1)[1]: v for k, v in page_vals.items() if k.startswith("layout.")}
+            if lay:
+                deck["layout"] = self._sanitize_layout(lay, deck.get("layout") or _LAYOUT_DEFAULT)
+            self._save(); self._publish_cfg()
+        if cfg_patch:
+            lib.set_config(**cfg_patch)
+            # Neuer Ordner = bewusster Abgleich (Lauf durch den Ordner), Technik ohne Tasten-Folgen.
+            if "library_dir" in cfg_patch:
+                self._library_populate(entry, cur["deck_id"], rescan=True)
+                self._save(); self._schedule_recompute(); self._publish_cfg()
+        return self.plugin_settings(key)
 
     def _register_library_integration(self, key: str) -> None:
         """Die Mediathek als Integration im Kategorien-Tab eintragen (idempotent, Label live aus
@@ -7433,7 +7722,9 @@ class DeckCoreService:
             "known_flags": flags,
             # Deck-Liste fürs „Ordner"-Dropdown (open_deck) — leicht (id/label/icon + folder-Flag).
             "decks": [{"id": d["id"], "label": d.get("label", d["id"]), "icon": d.get("icon", "🎛"),
-                       "folder": bool(d.get("folder"))} for d in self._decks],
+                       "folder": bool(d.get("folder"))} for d in self._decks if not d.get("plugin")],
+            # Plugin-Arten mit ihren Instanzen (Editor: Funktion -> Typ, darunter die Einstellungen).
+            "plugins": self.plugins(),
         }
         out.update(self._extra_options() or {})
         return out
@@ -8209,7 +8500,7 @@ class DeckCoreService:
         if "jukebox" not in self._libraries:
             self.register_library("jukebox", self.jukebox, self.populate_jukebox,
                                   action_type="jukebox", monitor_type="jukebox_state",
-                                  fallback_label="Jukebox", fallback_icon="🎵")
+                                  fallback_label="Jukebox", fallback_icon="🎵", plugin="jukebox")
         # Erst die erzeugten Tasten ableiten, dann Auswertung und Auslieferung starten: der erste
         # Stand, den ein Tablet bekommt, ist vollstaendig (Codex R2 F01).
         await asyncio.to_thread(self.prepare_generated)
