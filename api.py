@@ -219,7 +219,10 @@ def build_streamdeck_router(
 
     @r.delete("/api/streamdeck/buttons/{bid}")
     def streamdeck_delete(bid: str, request: Request) -> JSONResponse:
-        return JSONResponse(get_service(request).delete_button(bid))
+        try:
+            return JSONResponse(get_service(request).delete_button(bid))
+        except ValueError as e:   # z. B. Button-Datei beim Start unlesbar (nichts wird gespeichert)
+            raise HTTPException(status_code=409, detail=str(e))
 
     # OBSBOT-OSC-Status (Live-Diagnose im Editor: ready · osc_blocked · osc_silent · plugin_only · no_app).
     @r.get("/api/obsbot/status")

@@ -26,7 +26,11 @@ export async function postJSON(path, body) {
 
 export async function delJSON(path) {
   const r = await fetch(path, { method: 'DELETE' })
-  if (!r.ok) throw new Error(`${r.status} ${r.statusText}`)
+  if (!r.ok) {
+    let detail = `${r.status} ${r.statusText}`
+    try { const j = await r.json(); if (j && j.detail) detail = j.detail } catch {}
+    throw new Error(detail)
+  }
   return r.json()
 }
 

@@ -2733,6 +2733,7 @@ export function StreamDeck() {
         Derselbe Button darf auf mehreren Decks liegen. Das Elgato-Plugin nutzt nur die Button-Definitionen. Live-Vorschau = jetzt.
       </p>
 
+      {data.buttons_unreadable && <p class="msg err" style="font-size:13px">⚠ {data.buttons_unreadable}</p>}
       <RefreshRate reg={data} onSaved={load} />
       {/* Auch der GLOBALE Look-Editor zeigt seine Farb-Swatches im aktiven Deck-Theme — sonst zeigt „Akzent 2"
           das Cockpit-Slate (Blau), während ein Theme-Schlüsselwort beim Drücken die Deck-Farbe (z.B. Gold) nimmt.

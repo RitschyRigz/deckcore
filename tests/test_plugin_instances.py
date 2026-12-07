@@ -413,8 +413,17 @@ def test_f15_a_one_time_unreadable_button_file_costs_neither_buttons_nor_instanc
     bf.write_text("{kaputt", encoding="utf-8")                     # erster Start: Lesefehler
     svc2 = _boot(rt, a)
     assert key in svc2._libraries                                  # Abgleich aus, nichts verworfen
-    svc2.upsert_button({"id": "x", "label": "x", "action": {"type": "none"}, "monitor": {"type": "none"},
-                        "states": [], "default": {}})
+    # Codex R10: Speichern/Loeschen werden VOR der Aenderung abgelehnt, mit klarer Meldung
+    pool_before = [dict(x) for x in svc2._buttons]
+    new_opener = _opener("open_neu", key)
+    for attempt in (lambda: svc2.upsert_button(new_opener), lambda: svc2.delete_button("open_bett")):
+        try:
+            attempt()
+            raise AssertionError("nicht abgelehnt")
+        except ValueError as e:
+            assert "nach dem Neustart erneut speichern" in str(e)
+    assert svc2._buttons == pool_before                            # Pool unveraendert
+    assert "nach dem Neustart" in svc2.registry()["buttons_unreadable"]
     assert bf.read_text(encoding="utf-8") == "{kaputt"              # nie mit dem Ersatzstand ueberschrieben
     backups = list((rt / "streamdeck_backups").glob("unreadable_*.json"))
     assert backups and backups[0].read_text(encoding="utf-8") == "{kaputt"
@@ -426,6 +435,30 @@ def test_f15_a_one_time_unreadable_button_file_costs_neither_buttons_nor_instanc
     assert key in svc3._libraries and svc3._plugin_instances[key]["bound"] is True
     ids = [r["id"] for r in json.loads((rt / "plugin_instances.json").read_text(encoding="utf-8"))["instances"]]
     assert ids == [key]
+    assert svc3.registry()["buttons_unreadable"] == ""
+    svc3.upsert_button(new_opener)                                 # nach dem Neustart wieder dauerhaft
+    saved = json.loads(bf.read_text(encoding="utf-8"))
+    assert {"open_bett", "open_neu"} <= {x["id"] for x in saved["buttons"]}
+
+
+def test_f15_both_routes_report_the_refusal_to_the_editor(tmp_path):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from deckcore.api import build_streamdeck_router
+    rt = tmp_path / "rt"
+    a = _music(tmp_path / "a", b"A")
+    svc = _boot(rt, a)
+    svc.upsert_button({"id": "k", "label": "k", "action": {"type": "none"}, "monitor": {"type": "none"},
+                       "states": [], "default": {}})
+    (rt / "streamdeck_buttons.json").write_text("{kaputt", encoding="utf-8")
+    svc2 = _boot(rt, a)
+    app = FastAPI()
+    app.include_router(build_streamdeck_router(lambda request: svc2))
+    c = TestClient(app)
+    r = c.post("/api/streamdeck/buttons", json={"id": "n", "label": "n", "action": {"type": "none"}})
+    assert r.status_code == 400 and "nach dem Neustart" in r.json()["detail"]
+    r = c.delete("/api/streamdeck/buttons/k")
+    assert r.status_code == 409 and "nach dem Neustart" in r.json()["detail"]
 
 
 def test_f15_restoring_a_backup_may_replace_an_unreadable_button_file(tmp_path):

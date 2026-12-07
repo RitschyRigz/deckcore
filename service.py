@@ -3059,6 +3059,16 @@ class DeckCoreService:
                 "look": self._look, "scene_flow": self._scene_flow,
                 "plugin_pages": dict(sorted(self._plugin_page_ids.items()))}
 
+    BUTTONS_UNREADABLE_MSG = ("Die Button-Datei konnte beim Start nicht gelesen werden. Nichts wird gespeichert — "
+                              "bitte nach dem Neustart erneut speichern (oder eine Sicherung zurückspielen).")
+
+    def _refuse_while_buttons_unreadable(self) -> None:
+        """Codex R10 F15: Pool-Aenderungen VOR der Aenderung ablehnen, solange die Button-Datei beim
+        Laden unlesbar war (``_save`` schreibt dann nicht) — sonst meldet der Editor „gespeichert",
+        und nach dem Neustart ist die Taste weg. ``ValueError``: beide Hosts melden es dem Editor."""
+        if getattr(self, "_buttons_unreadable", False):
+            raise ValueError(self.BUTTONS_UNREADABLE_MSG)
+
     def _keep_unreadable_copy(self) -> None:
         """Unlesbare Button-Datei zusaetzlich sichern (eigener Name, faellt nie aus der Snapshot-Rotation)."""
         try:
@@ -4970,7 +4980,9 @@ class DeckCoreService:
                 "refresh_min": _REFRESH_MIN, "refresh_max": _REFRESH_MAX,
                 "pool_categories": list(self._pool_categories),
                 "decks": self.decks(), "default_deck": _DEFAULT_DECK,
-                "look": dict(self._look)}
+                "look": dict(self._look),
+                # F15 (Codex R10): Editor zeigt einen Hinweis, dass Aenderungen nicht gespeichert werden
+                "buttons_unreadable": self.BUTTONS_UNREADABLE_MSG if getattr(self, "_buttons_unreadable", False) else ""}
 
     def get_tick(self) -> float:
         return round(self._tick, 2)
@@ -5002,6 +5014,7 @@ class DeckCoreService:
         Platzierungs-Felder (deck/group/style) gehören NICHT in den Pool und werden verworfen —
         Platzierung passiert über Deck-Items. ``place_on_deck`` (optional): einen FRISCH
         angelegten Button gleich auf dieses Deck legen (Komfort im Deck-Editor)."""
+        self._refuse_while_buttons_unreadable()
         bid = (button or {}).get("id")
         if not bid:
             raise ValueError("Button braucht eine 'id'.")
@@ -5060,6 +5073,7 @@ class DeckCoreService:
     def delete_button(self, bid: str) -> dict:
         """Button aus dem POOL löschen — und aus ALLEN Deck-Items entfernen (er kann auf
         mehreren Decks gelegen haben)."""
+        self._refuse_while_buttons_unreadable()
         bid = str(bid or "")
         before = len(self._buttons)
         self._buttons = [b for b in self._buttons if b.get("id") != bid]
