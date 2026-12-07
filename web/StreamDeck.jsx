@@ -2347,8 +2347,10 @@ function PluginSettings({ instKey, onReload, fallback }) {
   const [open, setOpen] = useState({})
   const [busy, setBusy] = useState(false)
   const [msg, setMsg] = useState(null)
+  const [texts, setTexts] = useState({})   // Rohtext der Felder list/json waehrend der Eingabe
+  const [bad, setBad] = useState({})       // json-Felder, die gerade nicht lesbar sind
   useEffect(() => {
-    setSt(null); setMsg(null)
+    setSt(null); setMsg(null); setTexts({}); setBad({})
     if (!instKey) { setSt({ ok: false, reason: 'keine Instanz' }); return }
     getJSON(url).then((c) => { setSt(c); setDraft(c.values || {}) })
       .catch((e) => setSt({ ok: false, reason: String(e.message || e), missing: true }))
@@ -2360,10 +2362,11 @@ function PluginSettings({ instKey, onReload, fallback }) {
   const changed = {}
   Object.keys(draft).forEach((k) => { if (JSON.stringify(draft[k]) !== JSON.stringify(vals[k])) changed[k] = draft[k] })
   const dirty = Object.keys(changed).length > 0
+  const hasBad = Object.values(bad).some(Boolean)
   const save = () => {
     setBusy(true); setMsg(null)
     postJSON(url, changed)
-      .then((c) => { setSt(c); setDraft(c.values || {}); setMsg({ ok: true, t: `✓ gespeichert · ${c.buttons} Tasten auf der Seite` }); onReload && onReload() })
+      .then((c) => { setSt(c); setDraft(c.values || {}); setTexts({}); setMsg({ ok: true, t: `✓ gespeichert · ${c.buttons} Tasten auf der Seite` }); onReload && onReload() })
       .catch((e) => setMsg({ ok: false, t: String(e.message || e) })).then(() => setBusy(false))
   }
   const pickFolder = async (fid) => {
@@ -2406,6 +2409,22 @@ function PluginSettings({ instKey, onReload, fallback }) {
           <span>{x}{fixed.has(x) && <span class="muted"> · feste Folge</span>}</span>
         </span>))}{!cur.length && <span class="muted">—</span>}</span>
     }
+    if (f.type === 'list') {
+      // Eine Zeile je Eintrag (z. B. Twitch-Logins); leere Zeilen zaehlen nicht.
+      const text = texts[f.id] != null ? texts[f.id] : (Array.isArray(v) ? v.join('\n') : '')
+      return <textarea class="reward-input" style="flex:1;min-height:110px" value={text}
+        onInput={(e) => { const t = e.currentTarget.value; setTexts((x) => ({ ...x, [f.id]: t }))
+          set(f.id, t.split('\n').map((l) => l.trim()).filter(Boolean)) }} />
+    }
+    if (f.type === 'json') {
+      const text = texts[f.id] != null ? texts[f.id] : JSON.stringify(v == null ? null : v, null, 2)
+      return <span style="display:flex;flex-direction:column;gap:4px;flex:1">
+        <textarea class="reward-input" style="flex:1;min-height:140px;font-family:monospace;font-size:12px" value={text}
+          onInput={(e) => { const t = e.currentTarget.value; setTexts((x) => ({ ...x, [f.id]: t }))
+            try { set(f.id, JSON.parse(t)); setBad((b) => ({ ...b, [f.id]: false })) } catch (_) { setBad((b) => ({ ...b, [f.id]: true })) } }} />
+        {bad[f.id] && <span class="msg small err">kein gültiges JSON — wird so nicht gespeichert</span>}
+      </span>
+    }
     if (f.type === 'theme') return <span style="flex:1">
       <DeckThemeEditor deck={{ id: st.deck_id, theme: v || null }} onPush={(th) => set(f.id, th)} />
     </span>
@@ -2418,7 +2437,9 @@ function PluginSettings({ instKey, onReload, fallback }) {
   return (
     <div class="sd-int-grp" style="margin-top:12px">
       <div class="sd-int-grp-h">
-        <span>🧩 {st.icon} {st.label} <span class="muted">— {st.page ? 'Seite' : 'Ordner-Seite (vor dem Umzug)'} „{st.deck_id || '—'}" · {st.buttons} Tasten · gilt für jeden Button dieser Instanz</span></span>
+        <span>🧩 {st.icon} {st.label} <span class="muted">— {st.source_of
+          ? `Quelle der Seite „${st.deck_id || '—'}" (Seite und Design bei ${st.source_of.icon} ${st.source_of.label})`
+          : `${st.page ? 'Seite' : 'Ordner-Seite (vor dem Umzug)'} „${st.deck_id || '—'}"`} · {st.buttons} Tasten · gilt für jeden Button dieser Instanz</span></span>
       </div>
       {(st.groups || []).map((g) => {
         const fs = (st.fields || []).filter((f) => f.group === g.id)
@@ -2439,10 +2460,12 @@ function PluginSettings({ instKey, onReload, fallback }) {
         )
       })}
       <div class="sd-int-gen" style="margin-top:12px;border-top:0.5px solid var(--line);padding-top:10px">
-        <button class="btn small" disabled={busy || !dirty} onClick={save}>{busy ? '… speichere' : '💾 Einstellungen speichern'}</button>
+        <button class="btn small" disabled={busy || !dirty || hasBad} onClick={save}>{busy ? '… speichere' : '💾 Einstellungen speichern'}</button>
         <span class="muted" style="font-size:12px">Titel kommen und gehen mit den Dateien im Ordner; Favoriten per Langdruck am Deck.</span>
         {msg && <span class={'msg small ' + (msg.ok ? 'ok' : 'err')}>{msg.t}</span>}
       </div>
+      {/* Weitere Quellen derselben Seite (z. B. Clips neben TTS): je Quelle eigene Einstellungen. */}
+      {(st.sources || []).map((s) => <PluginSettings key={s.id} instKey={s.id} onReload={onReload} />)}
     </div>
   )
 }
