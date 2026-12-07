@@ -35,6 +35,13 @@ import './deck.css'   // geteilte Deck-CSS (Editor .sd-* + Touch .t-*) — alle 
 // PLUGIN-BUTTON (plugin_page, Strang deck-plugins-20261207-01): oeffnet die Seite seiner Instanz wie ein
 // Ordner. Das Ziel (``action.deck``) loest der Server beim Ausliefern der Registry auf.
 const openerTarget = (a) => (a && (a.type === 'open_deck' || a.type === 'plugin_page') && a.deck) ? a.deck : ''
+// Wirksamer Oeffner: ein Plugin-Button ohne eigene Wahl nimmt den Standard seiner Seite (Ansicht,
+// Schliessen nach einer Aktion; Registry-Ausgabe page_mode/page_close — Strang deck-plugins-20261207-01, F01).
+const openerEntry = (a) => {
+  if (!a || a.type !== 'plugin_page') return { ...a }
+  return { ...a, mode: a.mode || a.page_mode || 'replace',
+           close_on_action: typeof a.close_on_action === 'boolean' ? a.close_on_action : a.page_close !== false }
+}
 
 // Bild-Vorladung: alle State-Icons des Pools einmal in den Browser-Cache holen → kein Flackern.
 const _preloadedIcons = new Set()
@@ -1182,12 +1189,13 @@ export function TouchDeck() {
     const a = (isLong ? longById[id] : actionById[id]) || {}
     if (openerTarget(a)) {
       navigationRef.current++; setPressError('')
-      if ((a.mode || 'replace') === 'radial') {
+      const op = openerEntry(a)
+      if ((op.mode || 'replace') === 'radial') {
         const el = evt && evt.currentTarget
         const r = el ? el.getBoundingClientRect() : { left: innerWidth / 2, top: innerHeight / 2, width: 0, height: 0 }
-        setOverlay({ deck: a.deck, opener: { ...a }, anchor: { x: r.left + r.width / 2, y: r.top + r.height / 2 } })
+        setOverlay({ deck: a.deck, opener: op, anchor: { x: r.left + r.width / 2, y: r.top + r.height / 2 } })
       } else {
-        setSlideDir(0); setOverlay(null); setNavStack((s) => [...s, { ...a }])
+        setSlideDir(0); setOverlay(null); setNavStack((s) => [...s, op])
       }
       return
     }
@@ -1257,13 +1265,17 @@ export function TouchDeck() {
   // auf :root unangetastet — das Deck-Theme überschreibt nur INNERHALB seines Panels, die Button-Farben darunter.
   // Klare Kaskade: global(:root) → Deck(.t-deck) → Taste(inline). Früher mutierte ein Effekt :root und kämpfte
   // mit dem globalen Theme (gleiche Inline-Deklaration) → „folgt global" ging verloren, Fader blieben slate-blau.
-  const _dtv = (_topDeck.theme && _topDeck.theme.vars) || null
+  // Plugin-Seite mit eigenem Design: ihre Werte gehen vor, was sie offen laesst, erbt sie vom Deck,
+  // von dem aus sie geoeffnet wurde (je Wert). Gewoehnliche Ordner bleiben wie bisher beim Deck-Theme.
+  const _pageTheme = (active.plugin && active.theme) || {}
+  const _dtvTop = (_topDeck.theme && _topDeck.theme.vars) || null
+  const _dtv = (_pageTheme.vars || _dtvTop) ? { ...(_dtvTop || {}), ...(_pageTheme.vars || {}) } : null
   const deckThemeCss = _dtv ? THEME_VAR_KEYS.map((k) => (_dtv[k] ? `${k}:${_dtv[k]}` : '')).filter(Boolean).join(';') : ''
   const deckStyle = `--sd-size:${size};--sd-font:${(layout.font_scale || 1) * scale}` + (deckThemeCss ? ';' + deckThemeCss : '')
   const showCatTitles = layout.show_category_titles !== false
   // Effektiver Kachel-Stil-Default = globaler Look + per-Deck-Override (reaktiv, damit Deck-Wechsel sofort greift).
   // Pro Taste via opts.skin überschreibbar.
-  const _effLook = { ...LOOK_DEFAULT, ...globalLook, ...((_topDeck.theme || {}).look || {}) }
+  const _effLook = { ...LOOK_DEFAULT, ...globalLook, ...((_topDeck.theme || {}).look || {}), ...(_pageTheme.look || {}) }
   const defSkin = _effLook.tile || 'brackets'
   // Layout-Signatur fürs Kachel-Memo (eff/Platzierung hängen am Layout; ändert sich selten).
   const layoutKey = JSON.stringify(layout)

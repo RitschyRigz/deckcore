@@ -871,7 +871,7 @@ function SceneFlowPanel({ onReload }) {
 // Per-Deck-Theme-Override: einem Deck ein eigenes komplettes Theme geben (Preset ODER frei angepasste Farben).
 // Beim Aktivieren des Decks färbt sich das GANZE Panel um (z.B. rot=Dual / blau=Solo). „(Globales Theme)" =
 // folgt dem Standard. Im GETEILTEN Editor → Cockpit UND RigzDeck bekommen es. Schreibt deck.theme via Route.
-function DeckThemeEditor({ deck, onReload }) {
+function DeckThemeEditor({ deck, onReload, onPush }) {
   const [open, setOpen] = useState(false)
   const cur = (deck && deck.theme) || null
   const curVars = (cur && cur.vars) || null
@@ -884,6 +884,8 @@ function DeckThemeEditor({ deck, onReload }) {
     const theme = {}
     if (vars) { theme.vars = vars; theme.name = name || 'Eigenes' }
     if (look && Object.keys(look).length) theme.look = look
+    // Plugin-Seite: Wert in den Entwurf der Plugin-Einstellungen (gespeichert mit „Einstellungen speichern").
+    if (onPush) { onPush(Object.keys(theme).length ? theme : null); return }
     postJSON('/api/streamdeck/deck/' + encodeURIComponent(deck.id) + '/theme',
       { theme: Object.keys(theme).length ? theme : null }).then(() => onReload && onReload()).catch(() => {})
   }
@@ -2343,6 +2345,20 @@ function PluginSettings({ instKey, onReload, fallback }) {
         <label key={o.id} class="sd-int-chk"><input type="checkbox" checked={cur.includes(o.id)}
           onChange={() => set(f.id, cur.includes(o.id) ? cur.filter((x) => x !== o.id) : [...cur, o.id])} /> {o.label}</label>))}</span>
     }
+    if (f.type === 'order') {
+      // Reihenfolge einer Liste (z. B. Abschnitte der Seite): ↑/↓ je Eintrag.
+      const cur = Array.isArray(v) ? v : []
+      const move = (i, d) => { const n = [...cur]; const j = i + d; if (j < 0 || j >= n.length) return; [n[i], n[j]] = [n[j], n[i]]; set(f.id, n) }
+      return <span style="display:flex;flex-direction:column;gap:3px;flex:1">{cur.map((x, i) => (
+        <span key={x} class="sd-inline" style="gap:6px">
+          <button class="btn ghost small" disabled={i === 0} onClick={() => move(i, -1)}>↑</button>
+          <button class="btn ghost small" disabled={i === cur.length - 1} onClick={() => move(i, 1)}>↓</button>
+          <span>{x}</span>
+        </span>))}{!cur.length && <span class="muted">—</span>}</span>
+    }
+    if (f.type === 'theme') return <span style="flex:1">
+      <DeckThemeEditor deck={{ id: st.deck_id, theme: v || null }} onPush={(th) => set(f.id, th)} />
+    </span>
     const pick = f.type === 'folder' ? pickFolder : f.type === 'file' ? pickFile : null
     return <span class="sd-inline" style="flex:1;gap:6px">
       <input class="reward-input" style="flex:1" value={v == null ? '' : v} onInput={(e) => set(f.id, e.currentTarget.value)} />
@@ -3265,7 +3281,8 @@ function ActionEditor({ action, options, onChange, replace, onPicked, title = '�
                     const kind = v.slice('plugin_page:'.length)
                     const p = (options.plugins || []).find((x) => x.kind === kind) || {}
                     const inst = ((p.instances || [])[0] || {}).id || ''
-                    replace({ type: 'plugin_page', plugin: kind, instance: inst, mode: 'replace' })
+                    // Ansicht und „Nach einer Aktion" bleiben offen = Standard der Seite (F01, Codex R5).
+                    replace({ type: 'plugin_page', plugin: kind, instance: inst })
                   } else replace({ type: v })
                 }}>
           {(options.plugins || []).length > 0 && (
@@ -3375,6 +3392,9 @@ function ActionEditor({ action, options, onChange, replace, onPicked, title = '�
         const p = (options.plugins || []).find((x) => x.kind === action.plugin) || { instances: [] }
         const insts = p.instances || []
         const inst = action.instance || (insts[0] || {}).id || ''
+        const cur = insts.find((i) => i.id === inst) || {}
+        const pageClose = cur.page_close !== false
+        const MODE_LABEL = { categories: 'Abschnitte mit Seitenleiste', replace: 'Raster', radial: 'Radial' }
         return (
           <>
             {insts.length > 1 && (
@@ -3389,9 +3409,17 @@ function ActionEditor({ action, options, onChange, replace, onPicked, title = '�
               <select class="so-delay"
                       value={action.close_on_action === true ? 'back' : action.close_on_action === false ? 'stay' : 'auto'}
                       onChange={(e) => { const v = e.currentTarget.value; onChange({ close_on_action: v === 'auto' ? undefined : (v === 'back') }) }}>
-                <option value="auto">Standard (bleibt offen)</option>
+                <option value="auto">{'Standard der Seite (' + (pageClose ? 'direkt zurück' : 'offen bleiben') + ')'}</option>
                 <option value="back">↩ direkt zurück zum Deck</option>
                 <option value="stay">📌 offen bleiben (bis „‹ Zurück")</option>
+              </select>
+            </div>
+            <div class="reward-row">
+              <span class="muted conn-label">Ansicht</span>
+              <select class="so-delay" value={action.mode || 'auto'}
+                      onChange={(e) => { const v = e.currentTarget.value; onChange({ mode: v === 'auto' ? undefined : v }) }}>
+                <option value="auto">{'Standard der Seite (' + (MODE_LABEL[cur.page_mode] || MODE_LABEL.categories) + ')'}</option>
+                {Object.entries(MODE_LABEL).map(([k, l]) => <option value={k}>{l}</option>)}
               </select>
             </div>
             <p class="muted sd-help">Öffnet die Seite des Plugins. Die Werkzeugleiste (Stop, Suche …) lässt die Seite immer offen.

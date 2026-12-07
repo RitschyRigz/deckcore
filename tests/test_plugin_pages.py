@@ -171,9 +171,24 @@ def test_new_folder_is_a_deliberate_rescan(tmp_path):
     svc = _service(tmp_path / "rt", lib)
     svc.adopt_plugin_page("jukebox")
     before = lib.scans
-    svc.set_plugin_settings("jukebox", {"library_dir": "D:/andere"})
-    assert lib.cfg["library_dir"] == "D:/andere" and lib.scans == before + 1
+    other = tmp_path / "andere"
+    other.mkdir()                                    # vorhandener, leerer Ordner = bewusste Wahl
+    assert svc.set_plugin_settings("jukebox", {"library_dir": str(other)})["ok"] is True
+    assert lib.cfg["library_dir"] == str(other) and lib.scans == before + 1
     assert svc.set_plugin_settings("jukebox", {"library_dir": "  "})["ok"] is False
+
+
+def test_mistyped_folder_keeps_the_source_and_its_keys(tmp_path):
+    """F14 (Codex R5): ein vertippter Ordner wechselt die Quelle nicht."""
+    lib = _lib()
+    svc = _service(tmp_path / "rt", lib)
+    svc.adopt_plugin_page("jukebox")
+    keys = [it["button"] for it in svc._deck("jukebox")["items"]]
+    before = lib.scans
+    out = svc.set_plugin_settings("jukebox", {"library_dir": str(tmp_path / "gibts_nicht")})
+    assert out == {"ok": False, "reason": "invalid_value: Ordner nicht gefunden"}
+    assert lib.cfg["library_dir"] == "C:/musik" and lib.scans == before
+    assert [it["button"] for it in svc._deck("jukebox")["items"]] == keys
 
 
 def test_deck_manager_and_import_keep_the_plugin_page(tmp_path):
@@ -188,3 +203,135 @@ def test_deck_manager_and_import_keep_the_plugin_page(tmp_path):
     svc.import_state(svc.export_state())
     assert svc._deck("jukebox")["plugin"] == "jukebox"
     assert svc._plugin_target({"type": "plugin_page", "plugin": "jukebox"}) == "jukebox"
+
+
+class LockedLib(FakeLib):
+    """Instanz-Config, deren Datei gerade belegt ist (Windows) bzw. unlesbar bleibt."""
+    mode = "raise"
+
+    def set_config(self, **kw):
+        if self.mode == "raise":
+            raise PermissionError("[WinError 5] Datei belegt")
+        return self.config()      # unlesbar: kehrt ohne Uebernahme zurueck
+
+
+def _locked(**cfg):
+    good = _lib(**cfg)
+    return LockedLib(good.tracks, good._styles, good.cfg)
+
+
+def test_folder_integration_does_not_offer_the_plugin_page(tmp_path):
+    """F11 (Codex R5): die Plugin-Seite ist kein Ordner zum Ankreuzen."""
+    lib = _lib()
+    svc = _service(tmp_path / "rt", lib)
+    svc.adopt_plugin_page("jukebox")
+    items = [it["id"] for g in svc._elements_raw("folders")["groups"] for it in g["items"]]
+    assert "jukebox" not in items
+    svc.integration_generate_selected("folders", {"groups": {"folders": ["jukebox"]}})
+    assert not any(b.get("id") == "folder_jukebox" for b in svc._buttons)
+
+
+def test_saved_folder_opener_on_the_plugin_page_survives_a_restart(tmp_path):
+    """F11 (Codex R5): ein gespeicherter Ordner-Oeffner auf die Plugin-Seite bleibt samt Platz
+    und wird beim Neustart ein Plugin-Button; ein wirklich geloeschter Ordner wird weiter geraeumt."""
+    rt = tmp_path / "rt"
+    lib = _lib()
+    svc = _service(rt, lib)
+    svc.adopt_plugin_page("jukebox")
+    data = _file(rt)
+    data["buttons"].append({"id": "folder_jukebox", "label": "Jukebox",
+                            "action": {"type": "open_deck", "deck": "jukebox", "mode": "replace"},
+                            "monitor": {"type": "none"}, "states": [], "default": {"icon": "🎵"}})
+    data["buttons"].append({"id": "folder_weg", "label": "Weg",
+                            "action": {"type": "open_deck", "deck": "geloescht", "mode": "replace"},
+                            "monitor": {"type": "none"}, "states": [], "default": {"icon": "📁"}})
+    main = next(d for d in data["decks"] if d["id"] == "main")
+    main["items"] += [{"button": "folder_jukebox", "category": ""}, {"button": "folder_weg", "category": ""}]
+    (rt / "streamdeck_buttons.json").write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    svc2 = _service(rt, lib, legacy_deck=False, opener=False)
+    btn = next(b for b in svc2._buttons if b["id"] == "folder_jukebox")
+    assert btn["action"] == {"type": "plugin_page", "plugin": "jukebox", "instance": "jukebox", "mode": "replace"}
+    placed = [it["button"] for it in svc2._deck("main")["items"]]
+    assert "folder_jukebox" in placed and "folder_weg" not in placed
+    assert not any(b["id"] == "folder_weg" for b in svc2._buttons)
+    saved = next(b for b in _file(rt)["buttons"] if b["id"] == "folder_jukebox")
+    assert saved["action"]["type"] == "plugin_page"
+
+
+def test_renaming_a_plugin_button_does_not_store_its_derived_target(tmp_path):
+    """F12 (Codex R5): Ziel und Seiten-Standard stehen nur in der Registry-Ausgabe."""
+    rt = tmp_path / "rt"
+    lib = _lib()
+    svc = _service(rt, lib)
+    svc.adopt_plugin_page("jukebox")
+    btn = next(b for b in svc.registry()["buttons"] if b["id"] == "open_jukebox")
+    btn = json.loads(json.dumps(btn))
+    btn["long_action"] = dict(btn["action"])
+    btn["label"] = "Musik"
+    svc.upsert_button(btn)
+    saved = next(b for b in _file(rt)["buttons"] if b["id"] == "open_jukebox")
+    for k in ("action", "long_action"):
+        assert not {"deck", "page_mode", "page_close"} & set(saved[k]), saved[k]
+    assert saved["label"] == "Musik"
+
+
+def test_page_change_is_only_confirmed_after_the_instance_config_holds_it(tmp_path):
+    """F13 (Codex R5): belegte oder unlesbare Config -> kein „gespeichert“, Seite unveraendert."""
+    lib = _locked()
+    svc = _service(tmp_path / "rt", lib)
+    svc._ensure_plugin_page("jukebox")         # Altstand: keine Seite -> Datenschritt schlaegt fehl
+    assert svc.adopt_plugin_page("jukebox") == {"ok": False, "reason": "page_not_written", "deck": "jukebox"}
+    assert next(b for b in svc._buttons if b["id"] == "open_jukebox")["action"]["type"] == "open_deck"
+    good = _lib()
+    svc_ok = _service(tmp_path / "rt2", good)
+    svc_ok.adopt_plugin_page("jukebox")
+    page = json.loads(json.dumps(good.cfg["page"]))
+    locked = LockedLib(good.tracks, good._styles, good.cfg)
+    svc3 = _service(tmp_path / "rt2", locked, legacy_deck=False, opener=False)
+    for mode in ("raise", "silent"):
+        locked.mode = mode
+        out = svc3.set_plugin_settings("jukebox", {"layout.button_size": 99})
+        assert out == {"ok": False, "reason": "page_not_written"}
+        assert svc3._deck("jukebox")["layout"]["button_size"] == page["layout"]["button_size"]
+        assert svc3.set_deck_theme("jukebox", {"vars": {"--bg": "#112233"}})["ok"] is False
+        assert "theme" not in svc3._deck("jukebox")
+    assert locked.cfg["page"] == page
+
+
+def test_new_opener_follows_the_page_default_and_can_differ(tmp_path):
+    """F01 (Codex R5): ein frisch angelegter Plugin-Button oeffnet wie der umgewandelte; der
+    Standard steht an der Seite, „Nach einer Aktion“ am Button ist eine Abweichung."""
+    lib = _lib()
+    svc = _service(tmp_path / "rt", lib)
+    svc.adopt_plugin_page("jukebox")
+    assert lib.cfg["page"]["mode"] == "replace" and lib.cfg["page"]["close_on_action"] is True  # vom alten Oeffner
+    svc.set_plugin_settings("jukebox", {"page_mode": "categories"})
+    svc.upsert_button({"id": "neu", "label": "Jukebox 2", "action": {"type": "plugin_page", "plugin": "jukebox"},
+                       "monitor": {"type": "none"}, "states": [], "default": {"icon": "🎵"}})
+    a = next(b for b in svc.registry()["buttons"] if b["id"] == "neu")["action"]
+    assert (a["deck"], a["page_mode"], a["page_close"]) == ("jukebox", "categories", True)
+    assert "close_on_action" not in a and "mode" not in a
+    svc.set_plugin_settings("jukebox", {"page_close": False})
+    a = next(b for b in svc.registry()["buttons"] if b["id"] == "neu")["action"]
+    assert a["page_close"] is False
+    assert svc.set_plugin_settings("jukebox", {"page_mode": "quatsch"})["ok"] is False
+
+
+def test_design_and_section_order_live_in_the_instance_and_survive_a_restart(tmp_path):
+    """F01 (Codex R5): Design-Override und Abschnittsfolge am Button, nach Neustart gleich."""
+    rt = tmp_path / "rt"
+    lib = _lib()
+    svc = _service(rt, lib)
+    svc.adopt_plugin_page("jukebox")
+    cats = list(svc._deck("jukebox")["categories"])
+    assert len(cats) >= 2
+    theme = {"name": "Eigenes", "vars": {"--accent": "#ff0000"}, "look": {"tile": "neon"}}
+    out = svc.set_plugin_settings("jukebox", {"page_theme": theme, "page_categories": list(reversed(cats))})
+    assert out["ok"] and out["values"]["page_categories"] == list(reversed(cats))
+    assert lib.cfg["page"]["theme"]["vars"] == {"--accent": "#ff0000"}
+    svc2 = _service(rt, lib, legacy_deck=False, opener=False)
+    page = svc2._deck("jukebox")
+    assert page["theme"]["vars"] == {"--accent": "#ff0000"} and page["theme"]["look"] == {"tile": "neon"}
+    assert page["categories"][:len(cats)] == list(reversed(cats))
+    svc2.set_plugin_settings("jukebox", {"page_theme": None})
+    assert "theme" not in lib.cfg["page"]

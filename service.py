@@ -1667,6 +1667,34 @@ def _vks_to_tokens(vks: list):
     return out
 
 
+
+def _sanitize_deck_theme(theme) -> dict:
+    """Deck-Theme-Override pruefen: nur bekannte CSS-Vars mit Hex-Farbe und Look-Teilwerte.
+    Leeres Ergebnis = kein Override (folgt global bzw. dem oeffnenden Deck)."""
+    th: dict = {}
+    if isinstance(theme, dict):
+        if isinstance(theme.get("vars"), dict):
+            v = {k: theme["vars"][k] for k in _THEME_VAR_KEYS if _is_hex_color(theme["vars"].get(k))}
+            if v:
+                th["vars"] = v
+                th["name"] = str(theme.get("name") or "")[:40]
+        lk = _look_overrides(theme.get("look"))   # per-Deck-Look-Override (Partial)
+        if lk:
+            th["look"] = lk
+    return th
+
+
+def _strip_plugin_targets(button: dict) -> dict:
+    """Plugin-Buttons tragen ihr Ziel nicht selbst: ``deck`` liefert nur die Registry-Ausgabe
+    (aus Instanz und deren Seite). Ein vom Editor zurueckgesandter Button verliert es hier
+    wieder, kurz wie lang (Strang deck-plugins-20261207-01, F12 Codex R5)."""
+    for k in ("action", "long_action"):
+        a = button.get(k) if isinstance(button, dict) else None
+        if isinstance(a, dict) and a.get("type") == "plugin_page":
+            for f in ("deck", "page_mode", "page_close"):
+                a.pop(f, None)
+    return button
+
 class DeckCoreService:
     """Generischer Stream-Deck-Kern: Registry + Monitor-Evaluation + Aktions-Ausführung.
     Eine Hülle (z.B. die RigzDeck-App) erbt davon und registriert über
@@ -1694,6 +1722,9 @@ class DeckCoreService:
         self._pool_categories: list[str] = []   # rein ORGANISATORISCH: klappbare Gruppen des Pools im Editor (≠ Deck-Item-categories)
         self._removed: set[str] = set()   # bewusst gelöschte Default-Button-IDs → NIE re-seeden
         self._decks: list[dict] = []   # Deck-TEMPLATES [{id,label,icon,layout,categories,items}] (Default-Deck garantiert in _load)
+        # Seiten-ID -> Plugin-Instanz der Plugin-Seiten (in der Datei vermerkt), damit die Bereinigung
+        # beim Laden Oeffner auf eine noch nicht wiederhergestellte Plugin-Seite nicht fuer tot haelt.
+        self._plugin_page_ids: dict[str, str] = {}
         self._look: dict = dict(_LOOK_DEFAULT)     # globaler Deck-„Look" (Kachel-Stil-Default/Druck/Ordner)
         self._tick = float(_TICK_SEC)              # globale Aktualisierungs-Rate (einstellbar)
         self._snap_t = -1e9                        # monotonic des letzten Auto-Snapshots (Backup-Drossel)
@@ -2130,7 +2161,7 @@ class DeckCoreService:
             if iid == "folders":
                 # Jeder angelegte Ordner (Sub-Deck) als ankreuzbares Element → bid folder_<slug>.
                 items = [{"id": d["id"], "label": d.get("label") or d["id"]}
-                         for d in self._decks if d.get("folder")]
+                         for d in self._decks if d.get("folder") and not d.get("plugin")]
                 return {"available": True, "groups": [
                     {"key": "folders", "label": "Ordner — ankreuzen legt den Öffnen-Button an", "items": items}]}
             if iid == "wavelink":
@@ -2559,7 +2590,7 @@ class DeckCoreService:
             elif iid == "folders":
                 # Jeder angekreuzte Ordner → ein open_deck-Button (id folder_<slug>). Standard-Look =
                 # Ordner-Symbol; via „🎨 Aussehen einfügen" frei überschreibbar. Abwählen entfernt ihn (Sync unten).
-                by_deck = {d["id"]: d for d in self._decks if d.get("folder")}
+                by_deck = {d["id"]: d for d in self._decks if d.get("folder") and not d.get("plugin")}
                 for did in groups.get("folders", []):
                     d = by_deck.get(str(did))
                     if not d:
@@ -2856,6 +2887,8 @@ class DeckCoreService:
                                                  if s and not (s in _seen or _seen.add(s))]
                     self._look = _sanitize_look(raw.get("look"))   # globaler Deck-Look (Stil/Druck/Ordner)
                     self._scene_flow = _sanitize_scene_flow(raw.get("scene_flow"))   # „logischer" Szenen-Ablauf
+                    if isinstance(raw.get("plugin_pages"), dict):
+                        self._plugin_page_ids.update({str(k): str(v) for k, v in raw["plugin_pages"].items() if k and v})
                     # Legacy-Top-Level (v1): EIN globales Layout + EINE globale Kategorie-Liste.
                     if isinstance(raw.get("layout"), dict):
                         legacy_layout = raw["layout"]
@@ -2999,11 +3032,12 @@ class DeckCoreService:
                 d = dict(d)
                 d["items"] = [it for it in d["items"] if kept(it.get("button"))]
             decks.append(d)
-        return {"buttons": [b for b in self._buttons if kept(b.get("id"))],
+        return {"buttons": [_strip_plugin_targets(json.loads(json.dumps(b))) for b in self._buttons if kept(b.get("id"))],
                 "tick_seconds": round(self._tick, 2),
                 "decks": decks, "pool_categories": self._pool_categories,
                 "removed": sorted(r for r in self._removed if not (gen and str(r).startswith(gen))),
-                "look": self._look, "scene_flow": self._scene_flow}
+                "look": self._look, "scene_flow": self._scene_flow,
+                "plugin_pages": dict(sorted(self._plugin_page_ids.items()))}
 
     def _save(self) -> None:
         if self._save_deferred:
@@ -3395,7 +3429,9 @@ class DeckCoreService:
         auf den Decks zurück — er zeigt ins Leere und lässt sich im „📁 Ordner"-Tab nicht mehr
         abwählen (kein Backing-Deck). Läuft als Selbstheilung beim Laden + als Kaskade beim
         Deck-Löschen. Rückgabe = Anzahl entfernter Buttons. Speichert NICHT (Aufrufer bündelt)."""
-        ids = self._deck_ids()
+        # Plugin-Seiten zaehlen als Ziel, auch bevor ihre Instanz sich angemeldet hat (beim Laden):
+        # ihre Oeffner wandelt ``_ensure_plugin_page`` danach in Plugin-Buttons (F11, Codex R5).
+        ids = set(self._deck_ids()) | set(self._plugin_page_ids)
         dead = [b.get("id") for b in self._buttons
                 if isinstance(b.get("action"), dict)
                 and b["action"].get("type") == "open_deck"
@@ -3448,20 +3484,14 @@ class DeckCoreService:
         deck = self._deck(deck_id)
         if not deck:
             return {"ok": False, "reason": "unknown_deck"}
-        th = {}
-        if isinstance(theme, dict):
-            if isinstance(theme.get("vars"), dict):
-                v = {k: theme["vars"][k] for k in _THEME_VAR_KEYS if _is_hex_color(theme["vars"].get(k))}
-                if v:
-                    th["vars"] = v
-                    th["name"] = str(theme.get("name") or "")[:40]
-            lk = _look_overrides(theme.get("look"))   # per-Deck-Look-Override (Partial)
-            if lk:
-                th["look"] = lk
+        before = self._page_snapshot(deck)
+        th = _sanitize_deck_theme(theme)
         if th:
             deck["theme"] = th
         else:
             deck.pop("theme", None)        # None/leer = Override ganz entfernen → folgt global
+        if not self._commit_plugin_page(deck, before):
+            return {"ok": False, "reason": "page_not_written"}
         self._save(); self._publish_cfg()
         return {"ok": True, "id": deck_id, "theme": deck.get("theme")}
 
@@ -3491,7 +3521,10 @@ class DeckCoreService:
         deck = self._deck(deck_id)
         if not deck:
             return {"ok": False, "reason": "unknown_deck"}
+        before = self._page_snapshot(deck)
         deck["layout"] = self._sanitize_layout(patch or {}, deck["layout"])
+        if not self._commit_plugin_page(deck, before):
+            return {"ok": False, "reason": "page_not_written"}
         self._save(); self._publish_cfg()
         return {"ok": True, "layout": dict(deck["layout"])}
 
@@ -3504,7 +3537,10 @@ class DeckCoreService:
             s = str(nm).strip()
             if s and s not in seen:
                 seen.add(s); out.append(s)
+        before = self._page_snapshot(deck)
         deck["categories"] = out
+        if not self._commit_plugin_page(deck, before):
+            return {"ok": False, "reason": "page_not_written"}
         self._save(); self._publish_cfg()
         return {"ok": True, "categories": list(out)}
 
@@ -4885,6 +4921,10 @@ class DeckCoreService:
                 a = b.get(k)
                 if isinstance(a, dict) and a.get("type") == "plugin_page":
                     a["deck"] = self._plugin_target(a)   # Navigationsziel fuers Panel (nur Ausgabe)
+                    # Standard der Seite fuer Oeffner ohne eigene Wahl (F01, Codex R5; nur Ausgabe):
+                    page = self._deck(a["deck"]) if a["deck"] else None
+                    a["page_mode"] = (page or {}).get("page_mode") or self.PLUGIN_PAGE_MODE_DEFAULT
+                    a["page_close"] = bool((page or {}).get("page_close", True))
         return {"buttons": buttons, "options": self.options(),
                 "tick_seconds": round(self._tick, 2),
                 "tick_min": _TICK_MIN, "tick_max": _TICK_MAX,
@@ -4936,6 +4976,7 @@ class DeckCoreService:
         # Platzierung gehört nicht in die Funktions-Definition.
         for f in ("deck", "group", "style"):
             button.pop(f, None)
+        _strip_plugin_targets(button)   # Ziel eines Plugin-Buttons ist abgeleitet (F12, Codex R5)
         # Pool-Kategorie (rein organisatorisch im Editor; KEINE Platzierung) — als getrimmten String halten,
         # neue Kategorie automatisch in die Liste aufnehmen.
         pc = str(button.get("pool_cat") or "").strip()
@@ -6313,7 +6354,10 @@ class DeckCoreService:
     # Instanz-Config ein ``page`` traegt (Name, Symbol, Layout, Abschnittsfolge, optional Theme);
     # Aenderungen an der Seite (Editor-Layout, Abschnitte) schreibt ``_save`` dorthin zurueck.
     # Ohne ``page`` bleibt die gespeicherte Ordner-Seite (Altstand vor dem Datenschritt) das Ziel.
-    PLUGIN_PAGE_KEYS = ("label", "icon", "layout", "categories", "theme")
+    PLUGIN_PAGE_KEYS = ("label", "icon", "layout", "categories", "theme", "page_mode", "page_close")
+    # Standard-Ansicht einer Plugin-Seite und waehlbare Ansichten (Oeffner ohne eigene Wahl).
+    PLUGIN_PAGE_MODE_DEFAULT = "categories"
+    PLUGIN_PAGE_MODES = (("categories", "Abschnitte mit Seitenleiste"), ("replace", "Raster"))
     PLUGIN_TECH_FIELDS = (("audio_device", "text", "Audio-Gerät (Name oder Teil davon)"),
                           ("mpv_path", "file", "mpv-Pfad (leer = automatisch)"))
 
@@ -6345,6 +6389,9 @@ class DeckCoreService:
             return None
         deck["id"] = did
         deck["plugin"] = str(key)
+        modes = {m for m, _l in self.PLUGIN_PAGE_MODES}
+        deck["page_mode"] = page.get("mode") if page.get("mode") in modes else self.PLUGIN_PAGE_MODE_DEFAULT
+        deck["page_close"] = bool(page.get("close_on_action", True))
         return deck
 
     def _ensure_plugin_page(self, key: str) -> bool:
@@ -6354,15 +6401,43 @@ class DeckCoreService:
         spec = self._plugin_page_spec(key)
         if spec is None:
             return False
+        self._plugin_page_ids[spec["id"]] = str(key)
         cur = self._deck(spec["id"])
-        if cur is not None and cur.get("plugin") == str(key):
-            return False
-        if cur is not None:
-            spec["items"] = list(cur.get("items") or [])
-            self._decks[self._decks.index(cur)] = spec
-        else:
-            self._decks.append(spec)
-        return True
+        changed = False
+        if cur is None or cur.get("plugin") != str(key):
+            if cur is not None:
+                spec["items"] = list(cur.get("items") or [])
+                self._decks[self._decks.index(cur)] = spec
+            else:
+                self._decks.append(spec)
+            changed = True
+        # Ordner-Oeffner auf die Plugin-Seite (aus alter Sicherung, Altstand, fremdem Erzeuger)
+        # werden Plugin-Buttons: eine Seite, eine Art Oeffner (F11, Codex R5).
+        if self._adopt_plugin_openers(key, spec["id"]):
+            self._save()    # Oeffner-Wandel ist eine echte Aenderung der Datei (_save beachtet den Aufschub)
+            changed = True
+        return changed
+
+    def _count_plugin_openers(self, did: str) -> int:
+        return sum(1 for b in self._buttons for k in ("action", "long_action")
+                   if isinstance(b.get(k), dict) and b[k].get("type") == "open_deck"
+                   and str(b[k].get("deck") or "") == did)
+
+    def _adopt_plugin_openers(self, key: str, did: str) -> int:
+        """``open_deck`` (kurz/lang) auf die Plugin-Seite ``did`` -> ``plugin_page`` derselben Instanz;
+        Modus und Schliessen-Verhalten bleiben. Rueckgabe = Anzahl umgewandelter Aktionen."""
+        kind = str((self._libraries.get(str(key)) or {}).get("plugin") or "")
+        if not kind or not did:
+            return 0
+        n = 0
+        for b in self._buttons:
+            for k in ("action", "long_action"):
+                a = b.get(k)
+                if isinstance(a, dict) and a.get("type") == "open_deck" and str(a.get("deck") or "") == did:
+                    keep = {f: a[f] for f in ("mode", "close_on_action") if f in a}
+                    b[k] = {"type": "plugin_page", "plugin": kind, "instance": str(key), **keep}
+                    n += 1
+        return n
 
     def _restore_plugin_pages(self) -> None:
         for key in self._plugin_libs():
@@ -6370,10 +6445,66 @@ class DeckCoreService:
 
     def _plugin_page_values(self, deck: dict) -> dict:
         page = {"label": deck.get("label"), "icon": deck.get("icon"),
-                "layout": dict(deck.get("layout") or {}), "categories": list(deck.get("categories") or [])}
+                "layout": dict(deck.get("layout") or {}), "categories": list(deck.get("categories") or []),
+                "mode": deck.get("page_mode") or self.PLUGIN_PAGE_MODE_DEFAULT,
+                "close_on_action": bool(deck.get("page_close", True))}
         if isinstance(deck.get("theme"), dict):
             page["theme"] = deck["theme"]
         return page
+
+    def _page_snapshot(self, deck: dict) -> dict:
+        return json.loads(json.dumps({k: deck[k] for k in self.PLUGIN_PAGE_KEYS if k in deck}))
+
+    def _commit_plugin_page(self, deck: dict, before: dict) -> bool:
+        """Eine ausdrueckliche Aenderung einer Plugin-Seite gilt erst, wenn ihre Instanz-Config sie
+        traegt; sonst wird die Seite im Speicher auf ``before`` zurueckgesetzt (F13, Codex R5).
+        Fuer gewoehnliche Decks immer True."""
+        entry = self._libraries.get(str(deck.get("plugin") or ""))
+        if not entry:
+            return True
+        if self._plugin_write_config(entry["get"](), page=self._plugin_page_values(deck)):
+            return True
+        for k in self.PLUGIN_PAGE_KEYS:
+            deck.pop(k, None)
+        deck.update(before)
+        return False
+
+    def _apply_plugin_page_values(self, deck: dict, vals: dict) -> None:
+        """Seiten-Felder der Plugin-Einstellungen auf das Seiten-Deck anwenden (schon geprueft)."""
+        if "page_label" in vals:
+            deck["label"] = str(vals["page_label"] or "").strip() or deck["label"]
+        if "page_icon" in vals:
+            deck["icon"] = str(vals["page_icon"] or "").strip() or deck["icon"]
+        if "page_mode" in vals:
+            deck["page_mode"] = str(vals["page_mode"])
+        if "page_close" in vals:
+            deck["page_close"] = bool(vals["page_close"])
+        if "page_categories" in vals:
+            cur = list(deck.get("categories") or [])
+            want = [c for c in dict.fromkeys(str(x) for x in (vals["page_categories"] or [])) if c in cur]
+            deck["categories"] = want + [c for c in cur if c not in want]
+        if "page_theme" in vals:
+            th = _sanitize_deck_theme(vals["page_theme"])
+            if th:
+                deck["theme"] = th
+            else:
+                deck.pop("theme", None)
+        lay = {k.split(".", 1)[1]: v for k, v in vals.items() if k.startswith("layout.")}
+        if lay:
+            deck["layout"] = self._sanitize_layout(lay, deck.get("layout") or _LAYOUT_DEFAULT)
+
+    @staticmethod
+    def _plugin_write_config(lib, **kw) -> bool:
+        """Instanz-Config schreiben und bestaetigen: True nur, wenn die Datei danach die Werte
+        traegt. Eine belegte (Windows) oder unlesbare Config meldet False statt Erfolg
+        (F13, Codex R5): ``set_config`` wirft dann bzw. kehrt unveraendert zurueck."""
+        try:
+            lib.set_config(**kw)
+            cfg = lib.config() or {}
+        except Exception as e:  # noqa: BLE001
+            log.warning("Instanz-Config nicht geschrieben (%s): %s", sorted(kw), e)
+            return False
+        return all(cfg.get(k) == v for k, v in kw.items())
 
     def _sync_plugin_pages(self) -> None:
         """Plugin-Seiten in ihre Instanz-Config zurueckschreiben (nur bei Aenderung)."""
@@ -6404,18 +6535,26 @@ class DeckCoreService:
         if deck is None:
             return {"ok": False, "reason": "no_page"}
         page_written = False
-        if not deck.get("plugin"):
-            lib.set_config(page=self._plugin_page_values(deck))
-            page_written = True
-            self._ensure_plugin_page(key)
         openers = 0
-        for b in self._buttons:
-            for k in ("action", "long_action"):
-                a = b.get(k)
-                if isinstance(a, dict) and a.get("type") == "open_deck" and str(a.get("deck") or "") == did:
-                    keep = {f: a[f] for f in ("mode", "close_on_action") if f in a}
-                    b[k] = {"type": "plugin_page", "plugin": kind, "instance": str(key), **keep}
-                    openers += 1
+        if not deck.get("plugin"):
+            # Erst die Seite sicher in der Instanz, dann die Oeffner: ohne bestaetigte Seite bleibt
+            # der Altstand unveraendert (F13, Codex R5).
+            values = self._plugin_page_values(deck)
+            # Standard der Seite = Verhalten des bisherigen Oeffners (Ansicht, Schliessen nach Titel).
+            first = next((b[k] for b in self._buttons for k in ("action", "long_action")
+                          if isinstance(b.get(k), dict) and b[k].get("type") == "open_deck"
+                          and str(b[k].get("deck") or "") == did), None)
+            if first:
+                if first.get("mode") in {m for m, _l in self.PLUGIN_PAGE_MODES}:
+                    values["mode"] = first["mode"]
+                if isinstance(first.get("close_on_action"), bool):
+                    values["close_on_action"] = first["close_on_action"]
+            if not self._plugin_write_config(lib, page=values):
+                return {"ok": False, "reason": "page_not_written", "deck": did}
+            page_written = True
+            openers = self._count_plugin_openers(did)
+            self._ensure_plugin_page(key)       # wandelt die Oeffner um und speichert
+        openers += self._adopt_plugin_openers(key, did)
         self._save(); self._schedule_recompute(); self._publish_cfg()
         return {"ok": True, "page_written": page_written, "openers": openers, "deck": did}
 
@@ -6431,7 +6570,9 @@ class DeckCoreService:
             deck = self._deck(did) if did else None
             spec["instances"].append({"id": key, "label": meta["label"], "icon": meta["icon"], "deck": did,
                                       "page": bool(deck and deck.get("plugin") == key),
-                                      "reachable": deck is not None})
+                                      "reachable": deck is not None,
+                                      "page_mode": (deck or {}).get("page_mode") or self.PLUGIN_PAGE_MODE_DEFAULT,
+                                      "page_close": bool((deck or {}).get("page_close", True))})
         return list(out.values())
 
     def _plugin_instance(self, action: dict) -> str:
@@ -6491,7 +6632,16 @@ class DeckCoreService:
         deck = self._deck(did) if did else None
         if deck is not None:
             fields += [{"id": "page_label", "group": "page", "type": "text", "label": "Name der Seite"},
-                       {"id": "page_icon", "group": "page", "type": "text", "label": "Symbol der Seite"}]
+                       {"id": "page_icon", "group": "page", "type": "text", "label": "Symbol der Seite"},
+                       {"id": "page_mode", "group": "page", "type": "select", "label": "Ansicht beim Öffnen",
+                        "options": [{"id": m, "label": l} for m, l in self.PLUGIN_PAGE_MODES]},
+                       {"id": "page_close", "group": "page", "type": "bool",
+                        "label": "Nach einem Titel zurück zum Deck",
+                        "help": "Standard für jeden Button dieser Seite; ein Button kann unter „Nach einer Aktion“ abweichen."},
+                       {"id": "page_categories", "group": "page", "type": "order", "label": "Abschnittsfolge",
+                        "help": "Sammel-Abschnitte (Neueste, Favoriten) bleiben als Block vorn."},
+                       {"id": "page_theme", "group": "page", "type": "theme", "label": "Design (Farben, Kachel-Look)",
+                        "help": "Leer = folgt dem Deck, von dem aus die Seite geöffnet wird."}]
             for k, (lo, hi) in _LAYOUT_BOUNDS.items():
                 fields.append({"id": "layout." + k, "group": "page", "type": "number",
                                "label": self.PLUGIN_LAYOUT_LABELS.get(k, k), "min": lo, "max": hi,
@@ -6513,6 +6663,10 @@ class DeckCoreService:
         if deck is not None:
             values["page_label"] = deck.get("label") or ""
             values["page_icon"] = deck.get("icon") or ""
+            values["page_mode"] = deck.get("page_mode") or self.PLUGIN_PAGE_MODE_DEFAULT
+            values["page_close"] = bool(deck.get("page_close", True))
+            values["page_categories"] = list(deck.get("categories") or [])
+            values["page_theme"] = deck.get("theme") or None
             for k, v in (deck.get("layout") or {}).items():
                 if k != "free":
                     values["layout." + k] = v
@@ -6520,8 +6674,7 @@ class DeckCoreService:
                 "deck_id": did, "page": bool(deck and deck.get("plugin") == key), "buttons": card["buttons"],
                 "groups": [{"id": "source", "label": "Quelle"}, {"id": "content", "label": "Inhalt"},
                            {"id": "page", "label": "Seite (Design)",
-                            "help": "Größe, Abstand und Spalten gelten für diese Seite. Farben und Kachel-Stil "
-                                    "kommen beim Öffnen vom Hauptdeck."},
+                            "help": "Gilt für jeden Button, der diese Seite öffnet."},
                            {"id": "tech", "label": "Technik", "collapsed": True}],
                 "fields": fields, "values": values}
 
@@ -6547,24 +6700,32 @@ class DeckCoreService:
         card_vals = {k: v for k, v in values.items() if offered[k]["group"] == "content"}
         cfg_patch = {k: str(v or "").strip() for k, v in values.items() if offered[k]["group"] in ("source", "tech")}
         page_vals = {k: v for k, v in values.items() if offered[k]["group"] == "page"}
-        if "library_dir" in cfg_patch and not cfg_patch["library_dir"]:
-            return {"ok": False, "reason": "invalid_value: Ordner leer"}
+        if "library_dir" in cfg_patch:
+            if not cfg_patch["library_dir"]:
+                return {"ok": False, "reason": "invalid_value: Ordner leer"}
+            # Ein vertippter Ordner wechselt die Quelle nicht (die Tasten bleiben); ein vorhandener,
+            # leerer Ordner ist eine bewusste Wahl und darf eine leere Seite ergeben (F14, Codex R5).
+            if not Path(cfg_patch["library_dir"]).is_dir():
+                return {"ok": False, "reason": "invalid_value: Ordner nicht gefunden"}
         if card_vals:
             res = self.set_library_card(key, card_vals)
             if not res.get("ok"):
                 return res
         if page_vals:
             deck = self._deck(cur["deck_id"])
-            if "page_label" in page_vals:
-                deck["label"] = str(page_vals["page_label"] or "").strip() or deck["label"]
-            if "page_icon" in page_vals:
-                deck["icon"] = str(page_vals["page_icon"] or "").strip() or deck["icon"]
-            lay = {k.split(".", 1)[1]: v for k, v in page_vals.items() if k.startswith("layout.")}
-            if lay:
-                deck["layout"] = self._sanitize_layout(lay, deck.get("layout") or _LAYOUT_DEFAULT)
+            if "page_mode" in page_vals and page_vals["page_mode"] not in {m for m, _l in self.PLUGIN_PAGE_MODES}:
+                return {"ok": False, "reason": "invalid_value: Ansicht"}
+            if "page_categories" in page_vals and not isinstance(page_vals["page_categories"], list):
+                return {"ok": False, "reason": "invalid_value: Abschnittsfolge"}
+            before = self._page_snapshot(deck)
+            self._apply_plugin_page_values(deck, page_vals)
+            # Plugin-Seite: Erfolg erst, wenn die Instanz-Config die Seite traegt (F13, Codex R5).
+            if not self._commit_plugin_page(deck, before):
+                return {"ok": False, "reason": "page_not_written"}
             self._save(); self._publish_cfg()
         if cfg_patch:
-            lib.set_config(**cfg_patch)
+            if not self._plugin_write_config(lib, **cfg_patch):
+                return {"ok": False, "reason": "config_not_written"}
             # Neuer Ordner = bewusster Abgleich (Lauf durch den Ordner), Technik ohne Tasten-Folgen.
             if "library_dir" in cfg_patch:
                 self._library_populate(entry, cur["deck_id"], rescan=True)
