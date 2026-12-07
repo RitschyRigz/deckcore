@@ -894,7 +894,16 @@ function DeckThemeEditor({ deck, onReload, onPush }) {
     const p = THEME_PRESETS.find((x) => x.id === id)
     if (p) push({ ...p.vars }, p.name, curLook)
   }
-  const editVar = (k, val) => push({ ...(curVars || THEME_PRESETS[0].vars), [k]: val }, 'Eigenes', curLook)
+  // Plugin-Seite (onPush): einzelne Farben ueberschreiben, der Rest erbt vom oeffnenden Deck (F01, Codex R6).
+  // Gewoehnliches Deck: wie bisher ein vollstaendiges Theme ab der ersten Palette.
+  const partial = !!onPush
+  const editVar = (k, val) => push({ ...(curVars || (partial ? {} : THEME_PRESETS[0].vars)), [k]: val }, 'Eigenes', curLook)
+  const inheritVar = (k) => {
+    const nv = { ...(curVars || {}) }; delete nv[k]
+    push(Object.keys(nv).length ? nv : null, curName, curLook)
+  }
+  const shownVar = (k) => (curVars && curVars[k]) ||
+    (getComputedStyle(document.documentElement).getPropertyValue(k) || '').trim() || '#000000'
   const setLook = (k, val) => {   // val==='' / null → Key entfernen (folgt global); sonst setzen
     const nl = { ...curLook }
     if (val === '' || val == null) delete nl[k]; else nl[k] = val
@@ -912,17 +921,21 @@ function DeckThemeEditor({ deck, onReload, onPush }) {
           {presetId === '__custom' && <option value="__custom">Eigenes</option>}
         </select>
         {curVars && <span class="sd-deck-theme-sw" style={`background:${curVars['--accent'] || '#888'}`} title={curName} />}
-        {curVars && <button class="btn ghost small" onClick={() => setOpen((o) => !o)}>{open ? 'Farben schließen' : '🎨 Farben anpassen'}</button>}
-        {curVars && <button class="btn ghost small danger" onClick={() => push(null, '', curLook)}>Farben auf global</button>}
+        {(curVars || partial) && <button class="btn ghost small" onClick={() => setOpen((o) => !o)}>{open ? 'Farben schließen' : '🎨 Farben anpassen'}</button>}
+        {curVars && <button class="btn ghost small danger" onClick={() => push(null, '', curLook)}>{partial ? 'Alle Farben vom Deck' : 'Farben auf global'}</button>}
       </div>
-      {curVars && open && (
+      {(curVars || partial) && open && (
         <div class="sd-dt-grid">
-          {THEME_VARS.map((v) => (
-            <label class="sd-dt-row" key={v.key} title={v.key}>
-              <input type="color" value={curVars[v.key] || '#000000'} onInput={(e) => editVar(v.key, e.currentTarget.value)} />
-              <span>{v.label}</span>
-            </label>
-          ))}
+          {THEME_VARS.map((v) => {
+            const own = !!(curVars && curVars[v.key])
+            return (
+              <label class="sd-dt-row" key={v.key} title={v.key}>
+                <input type="color" value={partial ? shownVar(v.key) : (curVars[v.key] || '#000000')} onInput={(e) => editVar(v.key, e.currentTarget.value)} />
+                <span>{v.label}{partial && !own && <span class="muted"> (vom Deck)</span>}</span>
+                {partial && own && <button class="btn ghost small" title="Wieder vom Deck übernehmen" onClick={(e) => { e.preventDefault(); inheritVar(v.key) }}>↺</button>}
+              </label>
+            )
+          })}
         </div>
       )}
       <div class="reward-row sd-state" style="flex-wrap:wrap;margin-top:8px">
@@ -2347,13 +2360,17 @@ function PluginSettings({ instKey, onReload, fallback }) {
     }
     if (f.type === 'order') {
       // Reihenfolge einer Liste (z. B. Abschnitte der Seite): ↑/↓ je Eintrag.
+      // Feste Eintraege (f.fixed, z. B. Sammel-Abschnitte mit Rollen-Folge) bewegen sich nicht und werden
+      // nicht uebersprungen: angeboten wird nur, was dauerhaft so bleibt (F01, Codex R6).
       const cur = Array.isArray(v) ? v : []
-      const move = (i, d) => { const n = [...cur]; const j = i + d; if (j < 0 || j >= n.length) return; [n[i], n[j]] = [n[j], n[i]]; set(f.id, n) }
+      const fixed = new Set(f.fixed || [])
+      const canMove = (i, d) => { const j = i + d; return j >= 0 && j < cur.length && !fixed.has(cur[i]) && !fixed.has(cur[j]) }
+      const move = (i, d) => { if (!canMove(i, d)) return; const n = [...cur]; const j = i + d; [n[i], n[j]] = [n[j], n[i]]; set(f.id, n) }
       return <span style="display:flex;flex-direction:column;gap:3px;flex:1">{cur.map((x, i) => (
         <span key={x} class="sd-inline" style="gap:6px">
-          <button class="btn ghost small" disabled={i === 0} onClick={() => move(i, -1)}>↑</button>
-          <button class="btn ghost small" disabled={i === cur.length - 1} onClick={() => move(i, 1)}>↓</button>
-          <span>{x}</span>
+          <button class="btn ghost small" disabled={!canMove(i, -1)} onClick={() => move(i, -1)}>↑</button>
+          <button class="btn ghost small" disabled={!canMove(i, 1)} onClick={() => move(i, 1)}>↓</button>
+          <span>{x}{fixed.has(x) && <span class="muted"> · feste Folge</span>}</span>
         </span>))}{!cur.length && <span class="muted">—</span>}</span>
     }
     if (f.type === 'theme') return <span style="flex:1">

@@ -250,7 +250,11 @@ def test_saved_folder_opener_on_the_plugin_page_survives_a_restart(tmp_path):
     (rt / "streamdeck_buttons.json").write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
     svc2 = _service(rt, lib, legacy_deck=False, opener=False)
     btn = next(b for b in svc2._buttons if b["id"] == "folder_jukebox")
-    assert btn["action"] == {"type": "plugin_page", "plugin": "jukebox", "instance": "jukebox", "mode": "replace"}
+    # wirksames Altverhalten bleibt (F11, Codex R6): Raster, nach einem Titel offen
+    assert btn["action"] == {"type": "plugin_page", "plugin": "jukebox", "instance": "jukebox",
+                             "mode": "replace", "close_on_action": False}
+    reg = next(b for b in svc2.registry()["buttons"] if b["id"] == "folder_jukebox")["action"]
+    assert reg["close_on_action"] is False and reg["page_close"] is True   # Taste geht vor Seitenstandard
     placed = [it["button"] for it in svc2._deck("main")["items"]]
     assert "folder_jukebox" in placed and "folder_weg" not in placed
     assert not any(b["id"] == "folder_weg" for b in svc2._buttons)
@@ -335,3 +339,50 @@ def test_design_and_section_order_live_in_the_instance_and_survive_a_restart(tmp
     assert page["categories"][:len(cats)] == list(reversed(cats))
     svc2.set_plugin_settings("jukebox", {"page_theme": None})
     assert "theme" not in lib.cfg["page"]
+
+
+def _fav_lib():
+    lib = _lib()
+    lib.tracks = [_track("t1", "dance", 3), _track("t2", "metal", 2), dict(_track("t3", "metal", 1), favorite=True)]
+    return lib
+
+
+def test_collection_sections_keep_their_role_order_and_the_answer_shows_it(tmp_path):
+    """F01 (Codex R6): Favoriten vor Neueste wird nicht angeboten bzw. nicht bestaetigt; die
+    Stil-Abschnitte bleiben frei, auch nach Abgleich und Neustart."""
+    rt = tmp_path / "rt"
+    lib = _fav_lib()
+    svc = _service(rt, lib)
+    svc.adopt_plugin_page("jukebox")
+    st = svc.plugin_settings("jukebox")
+    field = next(f for f in st["fields"] if f["id"] == "page_categories")
+    cats = st["values"]["page_categories"]
+    assert {"🆕 Neueste", "⭐ Favoriten"} <= set(field["fixed"])
+    assert cats.index("🆕 Neueste") < cats.index("⭐ Favoriten")
+    styles = [c for c in cats if c not in field["fixed"]]
+    tanz, metal = next(c for c in styles if "Tanz" in c), next(c for c in styles if "Metal" in c)
+    want = list(cats)
+    i, j = want.index("🆕 Neueste"), want.index("⭐ Favoriten")
+    want[i], want[j] = want[j], want[i]                      # Favoriten vor Neueste ...
+    a, b = want.index(tanz), want.index(metal)
+    want[a], want[b] = want[b], want[a]                      # ... und Metal vor Tanz
+    out = svc.set_plugin_settings("jukebox", {"page_categories": want})
+    eff = out["values"]["page_categories"]
+    assert eff.index("🆕 Neueste") < eff.index("⭐ Favoriten")   # Antwort zeigt die wirksame Folge
+    assert eff.index(metal) < eff.index(tanz)                     # freie Abschnitte folgen der Wahl
+    svc.prepare_generated()                                       # Abgleich
+    assert svc._deck("jukebox")["categories"] == eff
+    svc2 = _service(rt, lib, legacy_deck=False, opener=False)     # Neustart
+    assert svc2._deck("jukebox")["categories"] == eff
+
+
+def test_page_defaults_are_offered_only_on_the_plugin_page(tmp_path):
+    """F01 (Codex R6): vor dem Datenschritt kein Seitenstandard, der einen Neustart nicht uebersteht."""
+    lib = _lib()
+    svc = _service(tmp_path / "rt", lib)
+    ids = {f["id"] for f in svc.plugin_settings("jukebox")["fields"]}
+    assert not {"page_mode", "page_close"} & ids
+    assert svc.set_plugin_settings("jukebox", {"page_close": False})["reason"] == "unknown_fields:page_close"
+    svc.adopt_plugin_page("jukebox")
+    ids = {f["id"] for f in svc.plugin_settings("jukebox")["fields"]}
+    assert {"page_mode", "page_close"} <= ids

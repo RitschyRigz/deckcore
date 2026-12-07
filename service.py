@@ -5984,13 +5984,13 @@ class DeckCoreService:
     # dann Favoriten“). Ein Deck darf eine eigene Folge tragen (``deck.section_order``).
     SECTION_ORDER_DEFAULT = ("match", "new", "fav")
 
-    def _order_collection_sections(self, deck: dict) -> None:
-        """Sammel-Abschnitte ALLER Mediatheken eines Decks nach Rolle vorn ordnen — nach jedem
-        Abgleich, egal welche Mediathek zuletzt lief (Codex R4 F15: zwei Mediatheken im
-        Nipples-Deck). Rolle eines Abschnitts = ``<meta>_section`` seiner Tasten (match/new/fav);
-        alle anderen Abschnitte behalten ihre Reihenfolge dahinter."""
+    def _section_roles(self, deck: dict) -> list[str]:
         order = deck.get("section_order")
-        roles = [str(r) for r in order] if isinstance(order, list) else list(self.SECTION_ORDER_DEFAULT)
+        return [str(r) for r in order] if isinstance(order, list) else list(self.SECTION_ORDER_DEFAULT)
+
+    def _collection_section_roles(self, deck: dict) -> dict[str, str]:
+        """Abschnitt -> Rolle (match/new/fav) der Sammel-Abschnitte eines Decks, aus ihren Tasten."""
+        roles = self._section_roles(deck)
         by_id = {b.get("id"): b for b in self._buttons}
         role_of: dict[str, str] = {}
         for it in deck.get("items") or []:
@@ -6001,6 +6001,15 @@ class DeckCoreService:
             role = next((str(v) for k, v in btn.items() if k.endswith("_section") and v), "")
             if role in roles:
                 role_of[cat] = role
+        return role_of
+
+    def _order_collection_sections(self, deck: dict) -> None:
+        """Sammel-Abschnitte ALLER Mediatheken eines Decks nach Rolle vorn ordnen — nach jedem
+        Abgleich, egal welche Mediathek zuletzt lief (Codex R4 F15: zwei Mediatheken im
+        Nipples-Deck). Rolle eines Abschnitts = ``<meta>_section`` seiner Tasten (match/new/fav);
+        alle anderen Abschnitte behalten ihre Reihenfolge dahinter."""
+        roles = self._section_roles(deck)
+        role_of = self._collection_section_roles(deck)
         cats = list(deck.get("categories") or [])
         mine = [c for c in cats if c in role_of]
         if not mine:
@@ -6434,8 +6443,13 @@ class DeckCoreService:
             for k in ("action", "long_action"):
                 a = b.get(k)
                 if isinstance(a, dict) and a.get("type") == "open_deck" and str(a.get("deck") or "") == did:
-                    keep = {f: a[f] for f in ("mode", "close_on_action") if f in a}
-                    b[k] = {"type": "plugin_page", "plugin": kind, "instance": str(key), **keep}
+                    # Wirksames Verhalten des alten Oeffners bleibt ausdruecklich (F11, Codex R6): ein
+                    # Ordner-Oeffner ohne eigene Wahl war Raster und blieb nach einer Aktion offen
+                    # (Radial schloss) — ohne diese Werte wuerde er den Seitenstandard erben.
+                    mode = a.get("mode") or "replace"
+                    close = a["close_on_action"] if isinstance(a.get("close_on_action"), bool) else mode == "radial"
+                    b[k] = {"type": "plugin_page", "plugin": kind, "instance": str(key),
+                            "mode": mode, "close_on_action": close}
                     n += 1
         return n
 
@@ -6483,6 +6497,9 @@ class DeckCoreService:
             cur = list(deck.get("categories") or [])
             want = [c for c in dict.fromkeys(str(x) for x in (vals["page_categories"] or [])) if c in cur]
             deck["categories"] = want + [c for c in cur if c not in want]
+            # Sammel-Abschnitte folgen ihrer festen Rolle: gleich hier, damit die Antwort die
+            # wirksame Folge zeigt (F01, Codex R6).
+            self._order_collection_sections(deck)
         if "page_theme" in vals:
             th = _sanitize_deck_theme(vals["page_theme"])
             if th:
@@ -6632,14 +6649,19 @@ class DeckCoreService:
         deck = self._deck(did) if did else None
         if deck is not None:
             fields += [{"id": "page_label", "group": "page", "type": "text", "label": "Name der Seite"},
-                       {"id": "page_icon", "group": "page", "type": "text", "label": "Symbol der Seite"},
+                       {"id": "page_icon", "group": "page", "type": "text", "label": "Symbol der Seite"}]
+            # Seitenstandard (Ansicht, Schliessen) gibt es erst auf der Plugin-Seite; die gewoehnliche
+            # Ordner-Seite vor dem Datenschritt behielte ihn nicht ueber einen Neustart (F01, Codex R6).
+            if deck.get("plugin") == key:
+                fields += [
                        {"id": "page_mode", "group": "page", "type": "select", "label": "Ansicht beim Öffnen",
                         "options": [{"id": m, "label": l} for m, l in self.PLUGIN_PAGE_MODES]},
                        {"id": "page_close", "group": "page", "type": "bool",
                         "label": "Nach einem Titel zurück zum Deck",
-                        "help": "Standard für jeden Button dieser Seite; ein Button kann unter „Nach einer Aktion“ abweichen."},
-                       {"id": "page_categories", "group": "page", "type": "order", "label": "Abschnittsfolge",
-                        "help": "Sammel-Abschnitte (Neueste, Favoriten) bleiben als Block vorn."},
+                        "help": "Standard für jeden Button dieser Seite; ein Button kann unter „Nach einer Aktion“ abweichen."}]
+            fields += [{"id": "page_categories", "group": "page", "type": "order", "label": "Abschnittsfolge",
+                        "fixed": list(self._collection_section_roles(deck)),
+                        "help": "Sammel-Abschnitte (Neueste, Favoriten) haben eine feste Folge."},
                        {"id": "page_theme", "group": "page", "type": "theme", "label": "Design (Farben, Kachel-Look)",
                         "help": "Leer = folgt dem Deck, von dem aus die Seite geöffnet wird."}]
             for k, (lo, hi) in _LAYOUT_BOUNDS.items():
@@ -6663,8 +6685,9 @@ class DeckCoreService:
         if deck is not None:
             values["page_label"] = deck.get("label") or ""
             values["page_icon"] = deck.get("icon") or ""
-            values["page_mode"] = deck.get("page_mode") or self.PLUGIN_PAGE_MODE_DEFAULT
-            values["page_close"] = bool(deck.get("page_close", True))
+            if deck.get("plugin") == key:
+                values["page_mode"] = deck.get("page_mode") or self.PLUGIN_PAGE_MODE_DEFAULT
+                values["page_close"] = bool(deck.get("page_close", True))
             values["page_categories"] = list(deck.get("categories") or [])
             values["page_theme"] = deck.get("theme") or None
             for k, v in (deck.get("layout") or {}).items():
