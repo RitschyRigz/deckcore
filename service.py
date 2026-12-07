@@ -1749,6 +1749,10 @@ class DeckCoreService:
         self._look: dict = dict(_LOOK_DEFAULT)     # globaler Deck-„Look" (Kachel-Stil-Default/Druck/Ordner)
         self._tick = float(_TICK_SEC)              # globale Aktualisierungs-Rate (einstellbar)
         self._snap_t = -1e9                        # monotonic des letzten Auto-Snapshots (Backup-Drossel)
+        # Auto-Snapshots erst, wenn alle Hosts angemeldet haben (``prepare_generated``): vorher fehlten
+        # ihm Instanzen und Plugin-Configs (F23, Codex R18). Ein frueher faelliger wird vorgemerkt.
+        self._snap_ready = False
+        self._snap_pending = False
         self._resolved: dict[str, dict] = {}      # id → {label,title,icon,image,color}
         self._last_eval: dict[str, float] = {}    # button-id → monotonic der letzten Auswertung
         self._sse_cache: dict[str, Any] = {}      # topic → letztes Payload
@@ -3122,12 +3126,22 @@ class DeckCoreService:
         Ohne ``payload`` der vollstaendige Export samt Plugin-Teil (Seiten, Schalter, Instanzen), erst
         gebaut, wenn ein Snapshot faellig ist."""
         try:
+            if not force and not self._snap_ready:
+                self._snap_pending = True
+                return
             now = time.monotonic()
             if not force and now - self._snap_t < 300.0:
                 return
-            self._snap_t = now
             if payload is None:
-                payload = json.dumps(self.export_state(), ensure_ascii=False, indent=2)
+                state = self.export_state()
+                missing = (state.get("plugins") or {}).get("incomplete") or []
+                if missing and not force:
+                    # F24 (Codex R18): eine gerade unlesbare Instanz-Config gehoert nicht als
+                    # Vorgabewert in die Rotation; der naechste Speichervorgang versucht es erneut.
+                    log.warning("Auto-Snapshot ausgelassen: Config unlesbar (%s)", ", ".join(missing))
+                    return
+                payload = json.dumps(state, ensure_ascii=False, indent=2)
+            self._snap_t = now
             bdir = self._runtime / "streamdeck_backups"
             bdir.mkdir(parents=True, exist_ok=True)
             (bdir / ("snap_" + time.strftime("%Y%m%d_%H%M%S") + ".json")).write_text(payload, encoding="utf-8")
@@ -3179,7 +3193,9 @@ class DeckCoreService:
         self._reap_plugin_instances()          # angelegte Instanz ohne Oeffner in der Sicherung endet
         if gen:
             self.prepare_generated(rescan=True)    # Zurueckspielen = bewusster Abgleich
-        return {"ok": True, "buttons": len(self._buttons), "decks": len(self._decks), "plugins": plugins}
+        # F13 (Codex R18): ein Teilerfolg ist kein stiller Erfolg — der Editor zeigt Instanz und Grund.
+        return {"ok": True, "partial": bool(plugins.get("failed")), "buttons": len(self._buttons),
+                "decks": len(self._decks), "plugins": plugins}
 
     def export_zip(self, icons_dir=None) -> bytes:
         """Portable Backup-Datei (ZIP): Config + Custom-Icons. ``icons_dir`` = Host-Icon-Ordner (optional)."""
@@ -6411,7 +6427,8 @@ class DeckCoreService:
         if changed and not self._save_plugin_instance_records():
             log.error("Plugin-Instanzen: Abgleich nach dem Start nicht geschrieben (naechster Start gleicht erneut ab)")
 
-    def _spawn_plugin_instance(self, rec: dict, seed: "Optional[dict]" = None) -> "tuple[bool, str]":
+    def _spawn_plugin_instance(self, rec: dict, seed: "Optional[dict]" = None,
+                               seed_replace: bool = False) -> "tuple[bool, str]":
         """Mediathek einer Instanz bauen, bei ``seed`` ihre erste Config schreiben, dann anmelden.
         Ein Datensatz, dessen Art (noch) fehlt, bleibt gespeichert und wird nicht angemeldet."""
         key = str(rec["id"])
@@ -6426,7 +6443,8 @@ class DeckCoreService:
             self._plugin_instances[key] = dict(rec)
             log.warning("Plugin-Instanz %s nicht gebaut: %s", key, e)
             return False, "build_failed"
-        if seed is not None and not self._plugin_write_config(lib, **seed):
+        if seed is not None and not (self._plugin_replace_config(lib, seed) if seed_replace
+                                     else self._plugin_write_config(lib, **seed)):
             return False, "config_not_written"
         self._plugin_instances[key] = dict(rec)
         prefix, meta_prefix = str(rec["prefix"]), str(rec["meta_prefix"])
@@ -7061,6 +7079,33 @@ class DeckCoreService:
             return False
         return all(cfg.get(k) == v for k, v in kw.items())
 
+    @classmethod
+    def _plugin_replace_config(cls, lib, cfg: dict) -> bool:
+        """Instanz-Config als Ganzes setzen und bestaetigen (Ruecksicherung einer angelegten Instanz,
+        F05 Codex R18). Eine Mediathek ohne ``replace_config`` bekommt die Werte ergaenzt."""
+        replace = getattr(lib, "replace_config", None)
+        if not callable(replace):
+            return cls._plugin_write_config(lib, **cfg)
+        try:
+            replace(dict(cfg))
+            now = lib.config() or {}
+        except Exception as e:  # noqa: BLE001
+            log.warning("Instanz-Config nicht ersetzt: %s", e)
+            return False
+        return now == cfg
+
+    @staticmethod
+    def _plugin_read_config(lib) -> "Optional[dict]":
+        """Config fuer die Sicherung: ``None``, wenn sie gerade nicht lesbar ist (F24, Codex R18) —
+        nie ein leerer Stand, der als Vorgabe gesichert wuerde."""
+        strict = getattr(lib, "config_strict", None)
+        try:
+            cfg = strict() if callable(strict) else lib.config()
+        except Exception as e:  # noqa: BLE001
+            log.warning("Sicherung: Config nicht lesbar: %s", e)
+            return None
+        return dict(cfg) if isinstance(cfg, dict) else None
+
     def _sync_plugin_pages(self) -> None:
         """Plugin-Seiten in ihre Instanz-Config zurueckschreiben (nur bei Aenderung)."""
         for d in self._decks:
@@ -7147,11 +7192,17 @@ class DeckCoreService:
 
     def _plugins_backup(self) -> dict:
         configs: dict = {}
+        incomplete: list = []
         for key in self._plugin_libs():
             try:
-                cfg = dict(self._plugin_entry(key)["get"]().config() or {})
-            except Exception as e:  # noqa: BLE001 - eine unlesbare Instanz bremst den Export nicht
-                log.warning("Sicherung: Config von %s nicht lesbar: %s", key, e)
+                cfg = self._plugin_read_config(self._plugin_entry(key)["get"]())
+            except Exception:  # noqa: BLE001 - eine unlesbare Instanz bremst den Export nicht
+                cfg = None
+            if cfg is None:
+                # F24 (Codex R18): fehlt in der Sicherung statt mit Vorgaben gefuellt; der Import
+                # laesst diese Instanz unberuehrt.
+                log.warning("Sicherung: Config von %s nicht lesbar — als unvollstaendig vermerkt", key)
+                incomplete.append(key)
                 continue
             if key in self._plugin_instances:
                 out = json.loads(json.dumps(cfg))
@@ -7164,7 +7215,8 @@ class DeckCoreService:
                     out["events"] = out.get("events") if isinstance(out.get("events"), dict) else {}
             configs[key] = out
         return {"version": self.PLUGIN_BACKUP_VERSION,
-                "instances": [dict(r) for r in self._plugin_instances.values()], "configs": configs}
+                "instances": [dict(r) for r in self._plugin_instances.values()], "configs": configs,
+                "incomplete": incomplete}
 
     def _backup_values(self, key: str, cfg: dict) -> dict:
         """Werte einer Instanz aus der Sicherung, so wie sie in die Config gehen: eine angelegte
@@ -7208,7 +7260,7 @@ class DeckCoreService:
                 self._plugin_instances[key] = rec            # damit _backup_values die ganze Config nimmt
                 seed = self._backup_values(key, cfg) or None
                 self._plugin_instances.pop(key, None)
-                ok, reason = self._spawn_plugin_instance(rec, seed=seed)
+                ok, reason = self._spawn_plugin_instance(rec, seed=seed, seed_replace=True)
                 if ok:
                     created.add(key)
                     report["created"].append(key)
@@ -7229,7 +7281,10 @@ class DeckCoreService:
             vals = self._backup_values(key, cfg)
             if not vals:
                 continue
-            if self._plugin_write_config(entry["get"](), **vals):
+            # Angelegte Instanz: die ganze gesicherte Config ERSETZT die heutige (spaetere Felder fallen
+            # weg, F05 Codex R18); sonst nur die Felder des Buttons.
+            if (self._plugin_replace_config(entry["get"](), vals) if key in self._plugin_instances
+                    else self._plugin_write_config(entry["get"](), **vals)):
                 report["written"].append(key)
             else:
                 report["failed"].append({"key": key, "reason": "config_not_written"})
@@ -7248,15 +7303,26 @@ class DeckCoreService:
                 report["converted"].append(key)
             else:
                 report["failed"].append({"key": key, "reason": "page_not_written"})
-        # 4) Altimport ohne Plugin-Teil: Schalter auf die Vorgabe der Anmeldung (wie der Datenschritt).
+        # 4) Altimport ohne Plugin-Teil: Schalter auf die Vorgabe der Anmeldung (wie der Datenschritt),
+        #    Ereignisse am Button leer — die gab es damals nicht (F05, Codex R18). Die Kategorie-
+        #    Aktionen in styles.json bleiben, sie gehoeren nicht zur Deck-Sicherung.
         if plugins is None:
             for key, reg in list(self._connections.items()):
                 entry = self._libraries.get(key)
                 if entry is None or key in self._plugin_instances:
                     continue
+                vals: dict = {}
                 defaults = {s["id"]: s["default"] for s in reg["specs"] if s["kind"] == "switch"}
-                if defaults and self._plugin_write_config(entry["get"](), connections=defaults):
+                if defaults:
+                    vals["connections"] = defaults
+                if reg["events"]:
+                    vals["events"] = {}
+                if not vals:
+                    continue
+                if self._plugin_write_config(entry["get"](), **vals):
                     report["defaults"].append(key)
+                else:
+                    report["failed"].append({"key": key, "reason": "defaults_not_written"})
         return report
 
     def plugins(self) -> list[dict]:
@@ -7647,6 +7713,9 @@ class DeckCoreService:
             if any(f in cfg_patch for f in self.PLUGIN_RESCAN_FIELDS):
                 self._library_populate(entry, cur["deck_id"], rescan=True)
                 self._save(); self._schedule_recompute(); self._publish_cfg()
+        # Schalter/Ereignisse/Technik stehen nur in der Instanz-Config: _save sieht sie nicht, also
+        # den gedrosselten Snapshot hier anstossen (F23, Codex R18).
+        self._snapshot()
         return self.plugin_settings(key)
 
     def _apply_page_settings(self, deck_id: str, page_vals: dict) -> dict:
@@ -7678,6 +7747,7 @@ class DeckCoreService:
             res = self._apply_page_settings(cur["deck_id"], page_vals)
             if not res.get("ok"):
                 return res
+        self._snapshot()               # F23: Host-Felder sieht _save nicht
         return self.plugin_settings(key)
 
     def _register_library_integration(self, key: str) -> None:
@@ -9573,6 +9643,7 @@ class DeckCoreService:
         bewusster Abgleich) liest die Ordner dabei frisch ein."""
         t0 = time.monotonic()
         out: dict[str, str] = {}
+        self._snap_ready = True        # alle Hosts haben angemeldet: Snapshots sind vollstaendig (F23)
         self._save_deferred = True
         try:
             for key, entry in list(self._libraries.items()):
@@ -9595,6 +9666,9 @@ class DeckCoreService:
             if self._save_pending:
                 self._save_pending = False
                 self._save()
+        if self._snap_pending:
+            self._snap_pending = False
+            self._snapshot()           # der beim Laden vorgemerkte Snapshot, jetzt mit Plugin-Teil
         log.info("Erzeugte Tasten bereit in %.0f ms (%d Tasten gesamt): %s",
                  (time.monotonic() - t0) * 1000.0, len(self._buttons), out)
         self._schedule_recompute()

@@ -439,6 +439,12 @@ function BackupCard({ onReload }) {
   const [busy, setBusy] = useState(false)
   const [msg, setMsg] = useState(null)
   const [snaps, setSnaps] = useState([])
+  // F13 (Codex R18): Teilerfolg sichtbar — welche Plugin-Instanz nicht zurueckkam und warum.
+  const pluginNote = (d) => {
+    const failed = ((d && d.plugins && d.plugins.failed) || []).filter((f) => f && f.key)
+    return failed.length ? ' · ⚠ nicht vollständig zurückgespielt: '
+      + failed.map((f) => f.key + ' (' + (f.reason || 'Fehler') + ')').join(', ') : ''
+  }
   const loadSnaps = () => getJSON('/api/streamdeck/backups').then((d) => setSnaps(d.backups || [])).catch(() => {})
   useEffect(() => { loadSnaps() }, [])
   const onExport = async () => {
@@ -461,15 +467,16 @@ function BackupCard({ onReload }) {
     const f = e.currentTarget.files && e.currentTarget.files[0]
     e.currentTarget.value = ''
     if (!f) return
-    if (!confirm('Backup einspielen? Die aktuelle Config wird überschrieben (vorher automatisch gesichert).\n\n⚠ Spiele nur Backups ein, denen du vertraust — sie können Buttons enthalten, die beim Drücken Programme starten oder URLs aufrufen.')) return
+    if (!confirm('Backup einspielen? Die aktuelle Config wird überschrieben (vorher automatisch gesichert).\n\n⚠ Spiele nur Backups ein, denen du vertraust — sie können Buttons und Titel-Ereignisse enthalten, die Programme starten oder URLs aufrufen; Ereignisse laufen bei jedem Titel von selbst.')) return
     setBusy(true); setMsg(null)
     try {
       const fd = new FormData(); fd.append('file', f)
       const r = await fetch('/api/streamdeck/import', { method: 'POST', body: fd })
       if (!r.ok) throw new Error((await r.text()) || r.status)
       const d = await r.json()
-      setMsg(`✅ ${d.buttons} Buttons · ${d.decks} Decks · ${d.icons || 0} Icons zurückgespielt`
-        + (d.executable ? ` · ⚠ ${d.executable} Buttons starten Programme/URLs — vor dem Drücken prüfen` : ''))
+      setMsg(`${d.partial ? '⚠' : '✅'} ${d.buttons} Buttons · ${d.decks} Decks · ${d.icons || 0} Icons zurückgespielt`
+        + pluginNote(d)
+        + (d.executable ? ` · ⚠ ${d.executable} Buttons/Titel-Ereignisse starten Programme/URLs — Ereignisse laufen bei jedem Titel von selbst, bitte prüfen` : ''))
       onReload && onReload(); loadSnaps()
     } catch (er) { setMsg('Fehler: ' + er) }
     setBusy(false)
@@ -479,7 +486,7 @@ function BackupCard({ onReload }) {
     setBusy(true); setMsg(null)
     try {
       const r = await postJSON('/api/streamdeck/backups/restore', { name })
-      setMsg(`✅ wiederhergestellt (${r.buttons} Buttons)`); onReload && onReload(); loadSnaps()
+      setMsg(`${r.partial ? '⚠' : '✅'} wiederhergestellt (${r.buttons} Buttons)` + pluginNote(r)); onReload && onReload(); loadSnaps()
     } catch (e) { setMsg('Fehler: ' + e) }
     setBusy(false)
   }
@@ -493,8 +500,9 @@ function BackupCard({ onReload }) {
         {msg && <span class="msg">{msg}</span>}
       </div>
       <p class="muted" style="font-size:12px; margin:4px 0 0">
-        <b>Export</b> = eine portable Datei (Decks + Buttons + Custom-Icons) — zum Umzug auf den Gaming-PC oder als Sicherung.
+        <b>Export</b> = eine portable Datei (Decks + Buttons + Custom-Icons + Plugin-Seiten, Anbindungen, Ereignisse) — zum Umzug auf den Gaming-PC oder als Sicherung.
         <b> Import</b> spielt sie 1:1 zurück. <b>Auto-Snapshots</b> laufen leise bei jeder Änderung mit.
+        Medienordner und Raid-Favoriten sind nicht in der Datei: sie müssen am Ziel vorhanden sein.
       </p>
       {snaps.length > 0 && (
         <div style="margin-top:8px">

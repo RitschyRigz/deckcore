@@ -155,3 +155,156 @@ def test_import_hint_counts_executable_events_and_drops_page_openers(tmp_path):
     data["plugins"]["configs"]["jukebox"]["events"]["on_start"] = [{"type": "plugin_page", "plugin": "jukebox"}]
     other.import_state(data)
     assert other.plugin_settings("jukebox")["values"]["events.on_start"] == []
+
+
+# ── Codex R18: Ruecksicherung auf einen benutzten Stand (F05), Teilerfolg (F13), Snapshot-Zeitpunkt
+#    (F23), unlesbare Quelle (F24) ─────────────────────────────────────────────────────────────
+
+
+def _recent(svc, key):
+    return svc.plugin_settings(key)["values"].get("recent_section")
+
+
+def test_f05_restoring_onto_the_same_instance_drops_settings_made_after_the_backup(tmp_path):
+    a, b = _music(tmp_path / "a", b"A"), _music(tmp_path / "b", b"B")
+    rt = tmp_path / "rt"
+    svc = _start(rt, a)
+    key = svc.create_plugin_instance("jukebox", library_dir=str(b))["key"]
+    svc.upsert_button(_opener("open_bett", key), place_on_deck="main")
+    was = _recent(svc, key)
+    assert "recent_section" not in svc._libraries[key]["get"]().config()
+    backup = json.loads(json.dumps(svc.export_state()))
+    assert svc.set_plugin_settings(key, {"recent_section": 8})["ok"] and _recent(svc, key) == 8
+    res = svc.import_state(backup)
+    assert res["ok"] and not res["partial"] and key in res["plugins"]["written"]
+    for _round in (1, 2):                                                # Import, dann zweiter Start
+        assert _recent(svc, key) == was
+        assert "recent_section" not in svc._libraries[key]["get"]().config()
+        svc = _start(rt, a)
+
+
+def test_f05_an_old_snapshot_clears_button_events_set_up_later(tmp_path):
+    old_svc = _service(tmp_path / "alt", _lib())
+    old = json.loads(json.dumps(old_svc.export_state()))
+    old.pop("plugins")
+    lib = _lib()
+    svc = _service(tmp_path / "neu", lib)
+    svc.adopt_plugin_page("jukebox")
+    svc.register_connections("jukebox", SWITCHES, events=True)
+    ev = [{"type": "http", "url": "http://x"}]
+    assert svc.set_plugin_settings("jukebox", {"events.on_start": ev})["ok"]
+    assert svc.import_state(old)["ok"]
+    for _round in (1, 2):
+        assert svc.plugin_settings("jukebox")["values"]["events.on_start"] == []
+        assert lib.cfg["events"] == {}
+        svc = _service(tmp_path / "neu", lib)
+        svc.register_connections("jukebox", SWITCHES, events=True)
+
+
+def test_f13_a_refused_write_is_a_reported_partial_success_on_zip_import_and_snapshot_restore(tmp_path):
+    from deckcore.tests.test_plugin_pages import LockedLib
+
+    lib = _lib()
+    svc = _service(tmp_path / "rt", lib)
+    svc.adopt_plugin_page("jukebox")
+    svc.register_connections("jukebox", SWITCHES, events=True)
+    assert svc.set_plugin_settings("jukebox", {"conn.show": False, "conn.reserve": False})["ok"]
+    new = svc.export_zip()
+    old = json.loads(json.dumps(svc.export_state()))
+    old.pop("plugins")
+    bdir = tmp_path / "rt" / "streamdeck_backups"
+    bdir.mkdir(parents=True, exist_ok=True)
+    (bdir / "snap_20000101_000000.json").write_text(json.dumps(old), encoding="utf-8")
+    lib.__class__ = LockedLib                                            # Config-Datei ab jetzt belegt
+    for mode in ("raise", "silent"):
+        LockedLib.mode = mode
+        res = svc.import_zip(new)
+        assert res["ok"] and res["partial"] is True
+        assert {"key": "jukebox", "reason": "config_not_written"} in res["plugins"]["failed"]
+        res = svc.restore_backup("snap_20000101_000000.json")            # Altstand: Vorgabe scheitert
+        assert res["partial"] is True
+        assert {"key": "jukebox", "reason": "defaults_not_written"} in res["plugins"]["failed"]
+    assert svc.connection_values("jukebox") == {"show": False, "reserve": False}   # nichts still behauptet
+    LockedLib.mode = "raise"
+
+
+def _boot_with_default_button(rt, music):
+    """Start wie ``_boot``, aber mit einer neu zu ergaenzenden Standardtaste: ``_load`` speichert
+    dann schon im Konstruktor (vor jeder Anmeldung) — der Fall aus Codex R18 F23."""
+    from deckcore import jukebox as _jb
+    from deckcore.service import DeckCoreService
+    from deckcore.tests.test_plugin_instances import PAGE, Bus, _Player
+
+    extra = [{"id": "neu_std", "label": "Neu", "action": {"type": "none"}, "monitor": {"type": "none"},
+              "states": [], "default": {}}]
+    svc = DeckCoreService(Bus(), runtime_dir=rt, default_buttons=extra)
+    lib = _jb.Jukebox(rt, mpv_resolver=lambda p: "", run_actions=lambda a, c: {}, publish=None,
+                      player_factory=_Player)
+    if "page" not in (lib.config() or {}):
+        lib.set_config(library_dir=str(music), label="Jukebox", icon="🎵", deck_id="jukebox",
+                       audio_device="Music (Test)", search_slots=4, page=dict(PAGE))
+    svc._jukebox = lib
+    svc.register_library("jukebox", svc.jukebox, svc.populate_jukebox, action_type="jukebox",
+                         monitor_type="jukebox_state", fallback_label="Jukebox", fallback_icon="🎵",
+                         plugin="jukebox")
+
+    def build(rec):
+        return _jb.Jukebox(rt, mpv_resolver=lambda p: "", run_actions=lambda a, c: {}, publish=None,
+                           subdir=rec["subdir"], cover_route=rec["cover_route"], player_factory=_Player)
+    svc.register_plugin_kind("jukebox", build=build, action_type="jukebox", monitor_type="jukebox_state",
+                             label="Jukebox", icon="🎵", prefix_base="jbi",
+                             inherit=("audio_device", "mpv_path", "volume", "search_slots"))
+    before = sorted((rt / "streamdeck_backups").glob("snap_*.json"))
+    svc._restore_plugin_instances()
+    svc.prepare_generated()
+    return svc, before
+
+
+def test_f23_a_snapshot_due_while_loading_waits_for_the_plugins_and_button_settings_snapshot(tmp_path):
+    import shutil
+
+    a, b = _music(tmp_path / "a", b"A"), _music(tmp_path / "b", b"B")
+    rt = tmp_path / "rt"
+    svc = _start(rt, a)
+    key = svc.create_plugin_instance("jukebox", library_dir=str(b))["key"]
+    svc.upsert_button(_opener("open_bett", key), place_on_deck="main")
+    shutil.rmtree(rt / "streamdeck_backups")
+    svc2, before = _boot_with_default_button(rt, a)
+    assert before == []                                                  # im Konstruktor nur vorgemerkt
+    snaps = sorted((rt / "streamdeck_backups").glob("snap_*.json"))
+    assert len(snaps) == 1
+    snap = json.loads(snaps[0].read_text(encoding="utf-8"))
+    assert [r["id"] for r in snap["plugins"]["instances"]] == [key]
+    assert {"jukebox", key} <= set(snap["plugins"]["configs"])
+    # Nur ein Schalter am Button (kein _save): der gedrosselte Snapshot laeuft trotzdem
+    svc2.register_connections("jukebox", SWITCHES, events=True)
+    svc2._snap_t = -1e9
+    assert svc2.set_plugin_settings("jukebox", {"conn.show": False})["ok"]
+    newest = json.loads(sorted((rt / "streamdeck_backups").glob("snap_*.json"))[-1].read_text(encoding="utf-8"))
+    assert newest["plugins"]["configs"]["jukebox"]["connections"]["show"] is False
+
+
+def test_f24_an_unreadable_config_is_marked_missing_not_backed_up_as_defaults(tmp_path):
+    a = _music(tmp_path / "a", b"A")
+    rt = tmp_path / "rt"
+    svc = _start(rt, a)
+    ev = [{"type": "http", "url": "http://x"}]
+    assert svc.set_plugin_settings("jukebox", {"layout.cols": 5, "conn.show": False, "conn.reserve": False,
+                                               "events.on_start": ev})["ok"]
+    path = svc._libraries["jukebox"]["get"]()._dir / "config.json"
+    good = path.read_bytes()
+    path.write_text("{kaputt", encoding="utf-8")                         # gerade unlesbar
+    data = svc.export_state()
+    assert data["plugins"]["incomplete"] == ["jukebox"] and "jukebox" not in data["plugins"]["configs"]
+    n = len(svc.list_backups())
+    svc._snap_t = -1e9
+    svc._snapshot()
+    assert len(svc.list_backups()) == n                                  # nicht in die Rotation
+    other = _start(tmp_path / "kopie", a)
+    assert other.set_plugin_settings("jukebox", {"layout.cols": 3})["ok"]
+    other.import_state(json.loads(json.dumps(data)))
+    assert other._deck("jukebox")["layout"]["cols"] == 3                 # Ziel bleibt unberuehrt
+    path.write_bytes(good)                                               # wieder lesbar: Werte aus der Quelle
+    cfg = svc.export_state()["plugins"]["configs"]["jukebox"]
+    assert cfg["page"]["layout"]["cols"] == 5 and cfg["events"]["on_start"] == ev
+    assert cfg["connections"] == {"show": False, "reserve": False}

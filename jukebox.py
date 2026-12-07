@@ -586,6 +586,23 @@ class Jukebox:
     def config(self) -> dict:
         return self._json("config.json")
 
+    def config_strict(self) -> Optional[dict]:
+        """Wie ``config``, aber ``None``, wenn die Datei existiert und nicht lesbar ist — fuer die
+        Sicherung, die einen Lesefehler nie als leere Config ausgeben darf (F24, Codex R18)."""
+        return self._json_strict("config.json")
+
+    def replace_config(self, cfg: dict) -> dict:
+        """Config als Ganzes setzen (Ruecksicherung: was die Sicherung nicht kennt, faellt weg,
+        F05 Codex R18). Wie ``set_config``: bei gerade unlesbarer Datei wird NICHT geschrieben."""
+        if not isinstance(cfg, dict):
+            raise ValueError("config muss ein Objekt sein")
+        with self._config_lock:
+            if self._json_strict("config.json") is None:
+                log.warning("%s/config.json nicht lesbar — Ruecksicherung verworfen", self._dir.name)
+                return self.config()
+            self._write_json("config.json", dict(cfg))
+            return dict(cfg)
+
     def set_config(self, **kw) -> dict:
         """Lesen-aendern-schreiben unter einer Sperre und atomar. Ist die Datei gerade nicht
         lesbar, wird NICHT geschrieben (sonst schrumpft die Config auf die Aenderung —
