@@ -88,9 +88,11 @@ State-Match (``states[].when.op``): any | truthy | falsy | eq | ne |
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
 import logging
 import re
+import secrets
 import threading
 import time
 import urllib.error
@@ -1770,6 +1772,13 @@ class DeckCoreService:
         self._akb_state_cache: tuple = (None, 0.0)   # (button-state, monotonic) — Bridge-Status-Monitor gecacht (~5s)
         self._mp_cfg: Optional[dict] = None   # runtime/media_player.json (mpv_path), lazy geladen
         self._jukebox = None   # deckcore.jukebox.Jukebox, lazy (runtime/jukebox/*.json)
+        # Weitere Plugin-Instanzen (Strang deck-plugins-20261207-01, Bauabschnitt 2): Arten, die neu
+        # angelegt werden koennen (``register_plugin_kind``), und die angelegten Instanzen
+        # (``runtime/plugin_instances.json``). Zuhoerer erfahren Anlegen/Beenden (Host: Ducking).
+        self._plugin_kinds: dict[str, dict] = {}
+        self._plugin_instances: dict[str, dict] = {}
+        self._plugin_instance_listeners: list = []
+        self._retired_prefixes: set = set()   # beendete Instanzen: ein spaeter Abgleich legt nichts mehr an
         self._winaudio_cache: tuple = (None, 0.0)   # (Standard-Render-id, ts) — geteilt für alle winaudio_default-Buttons
         self._winaudio_devs_cache: tuple = (None, 0.0)   # (aktive Render-Geräteliste, ts) — für Namens-Auflösung
         self._app_exe_cache: dict = {}   # proc(lower) -> exe-Pfad (für App-Icon-Extraktion, gecacht)
@@ -5012,6 +5021,7 @@ class DeckCoreService:
         self._poll_cache.pop(bid, None)
         self._schedule_recompute()
         self._publish_cfg()
+        self._reap_plugin_instances()   # umgebunden: Instanz ohne Button endet (Modell 6)
         return button
 
     def delete_button(self, bid: str) -> dict:
@@ -5032,6 +5042,7 @@ class DeckCoreService:
         self._save()
         self._publish()
         self._publish_cfg()
+        self._reap_plugin_instances()   # letzter Button weg: Instanz endet (Modell 6)
         return {"deleted": before - len(self._buttons), "items_removed": removed_items}
 
     PRESS_VARIANTS = ("short", "long")
@@ -5334,8 +5345,23 @@ class DeckCoreService:
         steps = [render(a) for a in actions if isinstance(a, dict)]
         return self._act_multi({"type": "multi", "steps": steps}, {"id": "jukebox"})
 
+    def _jukebox_for(self, ref: dict) -> "tuple[str, Any]":
+        """Jukebox einer Aktion/eines Monitors: ``library`` = angelegte Instanz, sonst die erste."""
+        key = str((ref or {}).get("library") or "")
+        if not key or key == "jukebox":
+            return "jukebox", self.jukebox()
+        entry = self._libraries.get(key)
+        if entry is None or entry.get("action_type") != "jukebox":
+            return key, None
+        return key, entry["get"]()
+
     def _act_jukebox(self, action: dict, btn: dict) -> dict:
-        jb = self.jukebox()
+        if str(action.get("library") or "") not in ("", "jukebox"):
+            key, jb = self._jukebox_for(action)
+        else:
+            key, jb = "jukebox", self.jukebox()
+        if jb is None:
+            return {"success": False, "message": "Jukebox-Instanz nicht angemeldet"}
         mode = str(action.get("mode") or "toggle").strip().lower()
         track = str(action.get("track") or "").strip()
         style = str(action.get("style") or "").strip()
@@ -5362,7 +5388,7 @@ class DeckCoreService:
         elif mode == "play":
             res = jb.play(track, style_override=style)
         elif mode == "favorite":
-            return self.library_favorite("jukebox", jb, track)
+            return self.library_favorite(key, jb, track)
         else:
             res = jb.toggle(track, style_override=style)
         ok = bool(res.get("ok"))
@@ -5386,7 +5412,10 @@ class DeckCoreService:
         return {"success": True, "message": f"{star}: {res.get('title')}", "favorite": bool(res.get("favorite"))}
 
     def _mon_jukebox_state(self, mon: dict, btn: dict) -> Any:
-        return self.jukebox().deck_state(str(mon.get("track") or ""), str(mon.get("style") or ""))
+        jb = self._jukebox_for(mon)[1] if str(mon.get("library") or "") not in ("", "jukebox") else self.jukebox()
+        if jb is None:
+            return None
+        return jb.deck_state(str(mon.get("track") or ""), str(mon.get("style") or ""))
 
     def populate_jukebox(self, deck_id: str = "", *, group: str = "Jukebox", **kw) -> dict:
         """Musik-Jukebox: siehe ``populate_library`` (Prefix ``jb_``, Aktion ``jukebox``)."""
@@ -5424,12 +5453,15 @@ class DeckCoreService:
         """Siehe ``_populate_library_locked`` — unter der Mediathek-Sperre, damit ein laufender
         Umzug (``rename_library_track``) und der Ordnerwaechter sich nie ueberholen."""
         with self._library_mutation_lock:
+            if str(kw.get("prefix") or "") in self._retired_prefixes:
+                return {"ok": False, "reason": "retired", "removed": 0}   # Instanz beendet
             return self._populate_library_locked(lib, deck_id, **kw)
 
     def _populate_library_locked(self, lib, deck_id: str = "", *, group: Optional[str] = None,
                          prefix: str = "jb_", action_type: str = "jukebox",
                          monitor_type: str = "jukebox_state", meta_prefix: str = "_jukebox",
-                         track_icon: str = "🎵", rescan: bool = True) -> dict:
+                         track_icon: str = "🎵", rescan: bool = True,
+                         bind: "Optional[dict]" = None) -> dict:
         """Pool-Buttons aus einer Mediathek ableiten — der Ordner ist die Wahrheit:
         je Track ``<prefix><id>`` (Toggle), je Stil MIT Tracks ``<prefix>random_<stil>``, plus
         ``<prefix>stop``. Tasten verschwundener Tracks/Stile werden entfernt. Auf dem Deck:
@@ -5444,8 +5476,11 @@ class DeckCoreService:
         und wird bei jedem Lauf gesetzt (kein Kleben alter Namen ueber ``_regen_preserve``).
         Tracks, die der Nutzer in der Kategorie-Liste abgewaehlt hat (``_removed``), werden
         NICHT erzeugt — verschwundene Tracks dagegen ohne Merken entfernt, damit sie beim
-        Wiederauftauchen zurueckkommen."""
+        Wiederauftauchen zurueckkommen.
+        ``bind`` (z. B. ``{"library": key}``) steht in jeder Aktion und jedem Monitor der Art, damit
+        ihr Handler die richtige Instanz findet (weitere Instanzen, Modell 6)."""
         jb = lib
+        B = dict(bind or {})
         group = self.library_category(jb, group or "Jukebox")
         # Tasten, die fuer die ganze Mediathek gelten (Stop, „Alle Titel laden", Wuerfel „alle"),
         # brauchen keine Kategorie: sie liegen im Stamm des Decks in der oberen Leiste (Richard
@@ -5578,8 +5613,8 @@ class DeckCoreService:
             order = [s for s in order if s in shown_styles or loans.get(s) in shown_styles]
         wanted: list[tuple[str, str]] = []   # (button_id, deck-kategorie) in Zielreihenfolge
         upsert({"id": prefix + "stop", "label": f"{group} Stop", "pool_cat": group,
-                "action": {"type": action_type, "mode": "stop"},
-                "monitor": {"type": monitor_type},
+                "action": {"type": action_type, "mode": "stop", **B},
+                "monitor": {"type": monitor_type, **B},
                 "states": [{"when": {"op": "eq", "value": "idle"}, "icon": "⏹", "title": f"{group}\nstill", "color": "off"},
                            {"when": {"op": "any"}, "icon": "⏹", "title": f"{group}\nSTOP", "color": "accent", "blink": False}],
                 "default": {"icon": "⏹", "title": f"{group}\nStop", "color": "off"}})
@@ -5654,8 +5689,8 @@ class DeckCoreService:
         if (jb.config() or {}).get("all_button") and hasattr(jb, "play_request"):
             all_label = str((jb.config() or {}).get("all_button_label") or f"{pick_label} (alle)")
             upsert({"id": prefix + "random_all", "label": all_label, "pool_cat": group,
-                    "action": {"type": action_type, "mode": "request", "text": "", "pick": category_pick},
-                    "monitor": {"type": monitor_type},
+                    "action": {"type": action_type, "mode": "request", "text": "", "pick": category_pick, **B},
+                    "monitor": {"type": monitor_type, **B},
                     "default": {"icon": pick_icon, "title": all_label.replace(" (", "\n("), "color": "off"}})
             wanted.append((prefix + "random_all", ROOT))
         elif prefix + "random_all" in pool_by_id:
@@ -5779,10 +5814,10 @@ class DeckCoreService:
                 olds.append({"default": dict(prev_default)})
             upsert({"id": bid, "label": name, "pool_cat": group, meta_prefix + "_track": tr["id"],
                     **extra,
-                    "action": {"type": action_type, "mode": "toggle", "track": tr["id"]},
+                    "action": {"type": action_type, "mode": "toggle", "track": tr["id"], **B},
                     # Langdruck = Favoriten-Stern an/aus (Abschnitt „Favoriten" folgt beim naechsten Abgleich)
-                    "long_action": {"type": action_type, "mode": "favorite", "track": tr["id"]},
-                    "monitor": {"type": monitor_type, "track": tr["id"]},
+                    "long_action": {"type": action_type, "mode": "favorite", "track": tr["id"], **B},
+                    "monitor": {"type": monitor_type, "track": tr["id"], **B},
                     "states": states(tr["id"], title, icon),
                     "default": {"icon": icon, "title": idle_title, "color": "off"}},
                    olds or None)
@@ -5827,8 +5862,8 @@ class DeckCoreService:
             label = style_label(sid)
             cat = style_cat(sid)
             upsert({"id": prefix + "random_" + _slug(sid), "label": f"{pick_label}: {label}", "pool_cat": group, meta_prefix + "_style": sid,
-                    "action": {"type": action_type, "mode": "random", "style": sid, "pick": category_pick},
-                    "monitor": {"type": monitor_type, "style": sid},
+                    "action": {"type": action_type, "mode": "random", "style": sid, "pick": category_pick, **B},
+                    "monitor": {"type": monitor_type, "style": sid, **B},
                     "states": states(sid, f"{pick_label}\n{label}", pick_icon),
                     "default": {"icon": pick_icon, "title": f"{pick_label}\n{label}", "color": "off"}},
                    [{"label": f"{old_pick}: {label}", "states": states(sid, f"{old_pick}\n{label}", old_icon),
@@ -6102,7 +6137,8 @@ class DeckCoreService:
                          meta_prefix: str = "_jukebox", action_type: str = "",
                          monitor_type: str = "", fallback_label: str = "",
                          fallback_icon: str = "🎵", description: str = "",
-                         picks: "Optional[Sequence[str]]" = None, plugin: str = "") -> None:
+                         picks: "Optional[Sequence[str]]" = None, plugin: str = "",
+                         integration: bool = True, bind: "Optional[dict]" = None) -> None:
         """Mediathek beim Ordnerwaechter anmelden. ``get_instance()`` liefert die Instanz
         (``deckcore.jukebox.Jukebox`` oder kompatibel), ``populate(deck_id)`` leitet die
         Tasten ab (typisch ein ``functools.partial`` auf ``populate_library``); ``prefix``/
@@ -6122,7 +6158,11 @@ class DeckCoreService:
         ``plugin``: Art eines Plugin-Buttons (z. B. ``jukebox``). Die Mediathek ist dann eine
         Instanz dieser Art: ein Button vom Typ ``plugin_page`` oeffnet ihre Seite, ihre
         Einstellungen stehen am Button (``plugin_settings``), und ihre Seite lebt nur im Speicher,
-        sobald die Instanz-Config ein ``page`` traegt (Strang deck-plugins-20261207-01)."""
+        sobald die Instanz-Config ein ``page`` traegt (Strang deck-plugins-20261207-01).
+
+        ``integration=False``: keine Integration im Kategorien-Tab (angelegte Instanzen teilen die
+        Aktion ihrer Art; die Einstellungen stehen am Plugin-Button). ``bind``: Felder, die jede
+        Aktion/jeder Monitor der Mediathek traegt, damit der Handler der Art die Instanz findet."""
         entry = self._libraries.get(key) or {}
         if picks:
             pick_list = tuple(dict.fromkeys(str(p).strip().lower() for p in picks if str(p).strip()))
@@ -6136,15 +6176,297 @@ class DeckCoreService:
                                 "action_type": str(action_type or ""), "monitor_type": str(monitor_type or ""),
                                 "fallback_label": str(fallback_label or key), "fallback_icon": str(fallback_icon or "🎵"),
                                 "description": str(description or ""), "picks": pick_list,
-                                "plugin": str(plugin or "").strip()}
+                                "plugin": str(plugin or "").strip(), "bind": dict(bind or {})}
         self.register_generated_prefix(str(prefix), key)
         self._pass_scan_gate(self._libraries[key])
-        if action_type:
+        if action_type and integration:
             self._register_library_integration(key)
         if self._libraries[key]["plugin"]:
             self._ensure_plugin_page(key)
         if self._watchers_started and self._loop is not None and (task is None or task.done()):
-            self._libraries[key]["task"] = asyncio.create_task(self._library_watch_loop(key))
+            # Anmeldung aus einem Worker-Thread (Editor legt eine Instanz an): Task im Loop anlegen.
+            if self._in_loop_thread():
+                self._start_library_watch(key)
+            else:
+                self._loop.call_soon_threadsafe(self._start_library_watch, key)
+
+    def _start_library_watch(self, key: str) -> None:
+        """Ordnerwaechter einer Mediathek starten (im Loop-Thread)."""
+        entry = self._libraries.get(key)
+        if entry is None or not self._watchers_started:
+            return
+        t = entry.get("task")
+        if t is None or t.done():
+            entry["task"] = asyncio.create_task(self._library_watch_loop(key))
+
+    def _in_loop_thread(self) -> bool:
+        try:
+            return asyncio.get_running_loop() is self._loop
+        except RuntimeError:
+            return False
+
+    # ── Weitere Plugin-Instanzen (Strang deck-plugins-20261207-01, Bauabschnitt 2, Modell 6) ─────
+    # Ein Plugin-Button kann eine NEUE Instanz seiner Art bekommen (z. B. eine zweite Jukebox auf
+    # einem anderen Ordner). Die Instanz hat eine stabile Kennung; daran haengen Laufzeitordner,
+    # Seite, Tastenpraefix, Suche, Monitor und Cover-Route. Die Datensaetze stehen in
+    # ``runtime/plugin_instances.json``; die Werte der Instanz in ihrer eigenen ``config.json``.
+    PLUGIN_INSTANCES_FILE = "plugin_instances.json"
+
+    def register_plugin_kind(self, kind: str, *, build, action_type: str, monitor_type: str,
+                             label: str = "", icon: str = "🧩", prefix_base: str = "",
+                             inherit: Sequence[str] = ()) -> None:
+        """Plugin-Art, von der weitere Instanzen angelegt werden koennen. ``build(rec)`` baut die
+        Mediathek einer Instanz aus ihrem Datensatz (``id``, ``subdir``, ``cover_route`` …) und
+        liefert sie; anmelden (Seite, Tasten, Waechter) macht der Kern. ``action_type``/
+        ``monitor_type`` = die Handler der Art; sie finden die Instanz ueber ``library`` in der
+        Aktion. ``inherit``: Config-Felder, die eine neue Instanz von der ersten ihrer Art
+        uebernimmt (Technik wie Geraet und Player)."""
+        k = str(kind or "").strip()
+        if not k:
+            return
+        self._plugin_kinds[k] = {"build": build, "action_type": str(action_type), "monitor_type": str(monitor_type),
+                                 "label": str(label or k), "icon": str(icon or "🧩"),
+                                 "prefix_base": str(prefix_base or (k[:2] + "i")),
+                                 "inherit": tuple(str(x) for x in inherit)}
+
+    def add_plugin_instance_listener(self, fn) -> None:
+        """``fn(event, key, lib)`` mit ``event`` = ``created``/``removed``. Schon laufende Instanzen
+        werden sofort als ``created`` gemeldet; die Reihenfolge von Host und Start ist egal."""
+        self._plugin_instance_listeners.append(fn)
+        for key in list(self._plugin_instances):
+            entry = self._libraries.get(key)
+            if entry is not None:
+                self._emit_plugin_instance("created", key, entry["get"](), only=fn)
+
+    def _emit_plugin_instance(self, event: str, key: str, lib, only=None) -> None:
+        for fn in ([only] if only else list(self._plugin_instance_listeners)):
+            try:
+                fn(event, key, lib)
+            except Exception as e:  # noqa: BLE001 - ein Zuhoerer bremst die Instanz nie
+                log.warning("Plugin-Instanz-Zuhoerer %s %s: %s", event, key, e)
+
+    def _plugin_instances_path(self) -> Path:
+        return self._runtime / self.PLUGIN_INSTANCES_FILE
+
+    def _load_plugin_instance_records(self) -> "Optional[list[dict]]":
+        """Datensaetze aus der Datei; None = Datei da, aber unlesbar (dann wird nie geschrieben)."""
+        p = self._plugin_instances_path()
+        if not p.exists():
+            return []
+        try:
+            raw = json.loads(p.read_text(encoding="utf-8-sig"))
+        except Exception as e:  # noqa: BLE001
+            log.error("%s unlesbar — weitere Instanzen bleiben aus, Datei unberuehrt: %s", p.name, e)
+            return None
+        return [dict(r) for r in (raw.get("instances") or [])
+                if isinstance(r, dict) and r.get("id") and r.get("plugin")]
+
+    def _save_plugin_instance_records(self) -> bool:
+        if getattr(self, "_plugin_instances_unreadable", False):
+            return False
+        p = self._plugin_instances_path()
+        doc = {"instances": [dict(r) for r in self._plugin_instances.values()]}
+        try:
+            self._runtime.mkdir(parents=True, exist_ok=True)
+            tmp = p.with_name(p.name + ".tmp")
+            tmp.write_text(json.dumps(doc, ensure_ascii=False, indent=2), encoding="utf-8")
+            tmp.replace(p)
+            return True
+        except Exception as e:  # noqa: BLE001
+            log.error("%s nicht geschrieben: %s", p.name, e)
+            return False
+
+    def _restore_plugin_instances(self) -> None:
+        """Beim Start: jede gespeicherte Instanz bauen und anmelden — vor der Seitenableitung."""
+        recs = self._load_plugin_instance_records()
+        if recs is None:
+            self._plugin_instances_unreadable = True
+            return
+        for rec in recs:
+            if rec["id"] in self._libraries:
+                continue
+            self._spawn_plugin_instance(rec)
+
+    def _spawn_plugin_instance(self, rec: dict, seed: "Optional[dict]" = None) -> "tuple[bool, str]":
+        """Mediathek einer Instanz bauen, bei ``seed`` ihre erste Config schreiben, dann anmelden.
+        Ein Datensatz, dessen Art (noch) fehlt, bleibt gespeichert und wird nicht angemeldet."""
+        key = str(rec["id"])
+        spec = self._plugin_kinds.get(str(rec.get("plugin") or ""))
+        if spec is None:
+            self._plugin_instances[key] = dict(rec)
+            log.warning("Plugin-Instanz %s: Art %s nicht angemeldet", key, rec.get("plugin"))
+            return False, "unknown_kind"
+        try:
+            lib = spec["build"](dict(rec, cover_route=f"/api/streamdeck/library/{key}/cover"))
+        except Exception as e:  # noqa: BLE001
+            self._plugin_instances[key] = dict(rec)
+            log.warning("Plugin-Instanz %s nicht gebaut: %s", key, e)
+            return False, "build_failed"
+        if seed is not None and not self._plugin_write_config(lib, **seed):
+            return False, "config_not_written"
+        self._plugin_instances[key] = dict(rec)
+        prefix, meta_prefix = str(rec["prefix"]), str(rec["meta_prefix"])
+        self._retired_prefixes.discard(prefix)
+        bind = {"library": key}
+        populate = functools.partial(self.populate_library, lib, group=str(rec.get("label") or spec["label"]),
+                                     prefix=prefix, action_type=spec["action_type"],
+                                     monitor_type=spec["monitor_type"], meta_prefix=meta_prefix,
+                                     track_icon=spec["icon"], bind=bind)
+        self.register_library(key, lambda: lib, populate, prefix=prefix, meta_prefix=meta_prefix,
+                              action_type=spec["action_type"], monitor_type=spec["monitor_type"],
+                              fallback_label=str(rec.get("label") or spec["label"]),
+                              fallback_icon=spec["icon"], plugin=str(rec["plugin"]),
+                              integration=False, bind=bind)
+        self._emit_plugin_instance("created", key, lib)
+        return True, ""
+
+    def create_plugin_instance(self, kind: str, *, label: str = "", library_dir: str = "") -> dict:
+        """Neue Instanz einer Plugin-Art anlegen (Editor: „Neue Instanz" am Plugin-Button). Sie
+        bekommt eine eigene Seite ohne Abschnitte; ``library_dir`` ist optional (sonst am Button
+        waehlen). Bis ein gespeicherter Button sie oeffnet, gilt sie als ungebunden."""
+        k = str(kind or "").strip()
+        spec = self._plugin_kinds.get(k)
+        if spec is None:
+            return {"ok": False, "reason": "unknown_kind"}
+        if getattr(self, "_plugin_instances_unreadable", False):
+            return {"ok": False, "reason": "instances_unreadable"}
+        library_dir = str(library_dir or "").strip()
+        if library_dir and not Path(library_dir).is_dir():
+            return {"ok": False, "reason": "library_dir_missing"}
+        while True:
+            tag = secrets.token_hex(3)
+            key = f"{k}_{tag}"
+            if key not in self._libraries and key not in self._plugin_instances:
+                break
+        n = len(self._plugin_libs(k)) + 1
+        label = str(label or "").strip() or f"{spec['label']} {n}"
+        rec = {"id": key, "plugin": k, "subdir": key, "prefix": f"{spec['prefix_base']}{tag}_",
+               "meta_prefix": f"_{key}", "label": label, "bound": False, "created": int(time.time())}
+        did = f"plugin_{key}"
+        seed = {"label": label, "icon": spec["icon"], "deck_id": did, "library_dir": library_dir,
+                "page": {"label": "", "icon": "", "layout": {}, "categories": [],
+                         "mode": self.PLUGIN_PAGE_MODE_DEFAULT, "close_on_action": True}}
+        first = next(iter(self._plugin_libs(k)), "")
+        if first:
+            try:
+                pcfg = self._libraries[first]["get"]().config() or {}
+            except Exception:  # noqa: BLE001
+                pcfg = {}
+            seed.update({f: pcfg[f] for f in spec["inherit"] if f in pcfg})
+        with self._library_mutation_lock:
+            ok, reason = self._spawn_plugin_instance(rec, seed=seed)
+            if not ok:
+                self._plugin_instances.pop(key, None)
+                return {"ok": False, "reason": reason}
+            if not self._save_plugin_instance_records():
+                self._retire_plugin_instance(key)
+                self._plugin_instances.pop(key, None)
+                return {"ok": False, "reason": "instances_not_written"}
+        entry = self._libraries[key]
+        try:
+            self._library_populate(entry, did, rescan=True)
+        except Exception as e:  # noqa: BLE001 - Instanz steht, nur die Tasten hinken
+            log.warning("Neue Instanz %s: erster Abgleich fehlgeschlagen: %s", key, e)
+        self._save(); self._schedule_recompute(); self._publish_cfg()
+        log.info("Plugin-Instanz angelegt: %s (%s, Ordner %s)", key, k, library_dir or "-")
+        return {"ok": True, "key": key, "deck": did, "label": label}
+
+    def _plugin_instance_refs(self, key: str) -> list:
+        return [b.get("id") for b in self._buttons for k in ("action", "long_action")
+                if isinstance(b.get(k), dict) and b[k].get("type") == "plugin_page"
+                and str(b[k].get("instance") or "") == str(key)]
+
+    def _retire_plugin_instance(self, key: str) -> "tuple[Any, int]":
+        """Instanz abmelden: Waechter beenden, Player stoppen, Seite und erzeugte Tasten entfernen.
+        Laufzeitordner und Medien bleiben auf der Platte. Rueckgabe = (Mediathek, entfernte Tasten)."""
+        entry = self._libraries.pop(str(key), None)
+        if entry is None:
+            return None, 0
+        lib = entry["get"]()
+        t = entry.get("task")
+        if t is not None and not t.done():
+            if self._in_loop_thread() or self._loop is None:
+                t.cancel()
+            else:
+                self._loop.call_soon_threadsafe(t.cancel)
+        try:
+            lib.stop()
+        except Exception as e:  # noqa: BLE001
+            log.warning("Plugin-Instanz %s: Stopp fehlgeschlagen: %s", key, e)
+        prefix = str(entry.get("prefix") or "")
+        gone = [b.get("id") for b in self._buttons if prefix and str(b.get("id") or "").startswith(prefix)]
+        for bid in gone:
+            self._pool_remove(bid, remember=False)
+        for did, owner in list(self._plugin_page_ids.items()):
+            if owner == str(key):
+                self._plugin_page_ids.pop(did, None)
+                deck = self._deck(did)
+                if deck is not None and deck.get("plugin") == str(key):
+                    self._decks.remove(deck)
+        if prefix:
+            self._retired_prefixes.add(prefix)
+            self._generated_prefixes.pop(prefix, None)
+            self._owner_prefixes.pop(prefix, None)
+            self._derived_prefixes.discard(prefix)
+            self._library_search.pop(prefix, None)
+            self._library_view_override.pop(prefix, None)
+        return lib, len(gone)
+
+    def remove_plugin_instance(self, key: str, *, force: bool = False) -> dict:
+        """Angelegte Instanz beenden. Solange ein Button sie oeffnet, nur mit ``force``. Die erste
+        Instanz einer Art (vom Host angemeldet) ist keine angelegte und bleibt."""
+        key = str(key or "")
+        if key not in self._plugin_instances:
+            return {"ok": False, "reason": "unknown_instance"}
+        refs = self._plugin_instance_refs(key)
+        if refs and not force:
+            return {"ok": False, "reason": "in_use", "buttons": refs}
+        with self._library_mutation_lock:
+            lib, n = self._retire_plugin_instance(key)
+            rec = self._plugin_instances.pop(key, None)
+            if not self._save_plugin_instance_records() and rec is not None:
+                log.error("Plugin-Instanz %s beendet, Datensatz aber nicht geloescht", key)
+        self._emit_plugin_instance("removed", key, lib)
+        self._save(); self._schedule_recompute(); self._publish_cfg()
+        log.info("Plugin-Instanz beendet: %s (%d Tasten entfernt)", key, n)
+        return {"ok": True, "key": key, "removed_buttons": n}
+
+    def _reap_plugin_instances(self) -> list:
+        """Nach einer Button-Aenderung: Instanzen, die ein Button oeffnet, gelten als gebunden; eine
+        gebundene Instanz ohne oeffnenden Button (letzter Button geloescht oder umgebunden) endet."""
+        changed, reaped = False, []
+        for key, rec in list(self._plugin_instances.items()):
+            refs = self._plugin_instance_refs(key)
+            if refs and not rec.get("bound"):
+                rec["bound"] = True
+                changed = True
+            elif not refs and rec.get("bound") and key in self._libraries:
+                reaped.append(key)
+        if changed:
+            self._save_plugin_instance_records()
+        for key in reaped:
+            self.remove_plugin_instance(key)
+        return reaped
+
+    def _build_jukebox_instance(self, rec: dict):
+        """Weitere Instanz der Art ``jukebox``: dieselbe deckcore-Jukebox, eigener Laufzeitordner."""
+        from . import jukebox as _jb
+        from . import mediaplayer as _mp
+
+        def _resolve(p):
+            return _mp.resolve_mpv(p or (self._mediaplayer_cfg() or {}).get("mpv_path") or None)
+
+        return _jb.Jukebox(self._runtime, mpv_resolver=_resolve, run_actions=self._jukebox_run_actions,
+                           publish=self.bus.publish, subdir=str(rec["subdir"]),
+                           cover_route=str(rec.get("cover_route") or ""))
+
+    def library_cover(self, key: str, track_id: str):
+        """Cover-Datei eines Titels einer angemeldeten Mediathek (Route je Instanz), sonst None."""
+        entry = self._libraries.get(str(key or ""))
+        if entry is None:
+            return None
+        cover = getattr(entry["get"](), "cover", None)
+        return cover(track_id) if callable(cover) else None
 
     def libraries(self) -> dict[str, dict]:
         """Registrierte Mediatheken ``{key: entry}`` (Registry-Sicht fuer Hosts, read-only)."""
@@ -6582,14 +6904,16 @@ class DeckCoreService:
             entry = self._libraries[key]
             meta = self._library_meta(key)
             kind = str(entry["plugin"])
-            spec = out.setdefault(kind, {"kind": kind, "label": meta["label"], "icon": meta["icon"], "instances": []})
+            spec = out.setdefault(kind, {"kind": kind, "label": meta["label"], "icon": meta["icon"], "instances": [],
+                                         "can_create": kind in self._plugin_kinds})
             did = meta["deck_id"]
             deck = self._deck(did) if did else None
             spec["instances"].append({"id": key, "label": meta["label"], "icon": meta["icon"], "deck": did,
                                       "page": bool(deck and deck.get("plugin") == key),
                                       "reachable": deck is not None,
                                       "page_mode": (deck or {}).get("page_mode") or self.PLUGIN_PAGE_MODE_DEFAULT,
-                                      "page_close": bool((deck or {}).get("page_close", True))})
+                                      "page_close": bool((deck or {}).get("page_close", True)),
+                                      "created": key in self._plugin_instances})
         return list(out.values())
 
     def _plugin_instance(self, action: dict) -> str:
@@ -7280,7 +7604,7 @@ class DeckCoreService:
         if handler is None:
             return {"success": False, "message": f"Mediathek ohne Wiedergabe-Aktion ({atype or 'keine'})"}
         tid = str(st["hits"][n - 1].get("id") or "")
-        res = handler({"type": atype, "mode": "toggle", "track": tid}, btn) or {}
+        res = handler({"type": atype, "mode": "toggle", "track": tid, **(entry.get("bind") or {})}, btn) or {}
         return {"success": bool(res.get("success")), "message": str(res.get("message") or "")}
 
     def _library_deck_track_ids(self, lib, tracks: list, prefix: str) -> set:
@@ -8685,6 +9009,15 @@ class DeckCoreService:
             self.register_library("jukebox", self.jukebox, self.populate_jukebox,
                                   action_type="jukebox", monitor_type="jukebox_state",
                                   fallback_label="Jukebox", fallback_icon="🎵", plugin="jukebox")
+        if "jukebox" not in self._plugin_kinds:
+            # Weitere Jukebox-Instanzen (Modell 6): dieselbe Maschine, eigener Ordner. Technik
+            # (Geraet, Player, Pegel) und die Suche uebernimmt eine neue Instanz von der ersten.
+            self.register_plugin_kind("jukebox", build=self._build_jukebox_instance,
+                                      action_type="jukebox", monitor_type="jukebox_state",
+                                      label="Jukebox", icon="🎵", prefix_base="jbi",
+                                      inherit=("audio_device", "mpv_path", "volume", "search_slots"))
+        # Angelegte Instanzen vor der Seitenableitung, damit ihre Seiten im ersten Stand stehen.
+        self._restore_plugin_instances()
         # Erst die erzeugten Tasten ableiten, dann Auswertung und Auslieferung starten: der erste
         # Stand, den ein Tablet bekommt, ist vollstaendig (Codex R2 F01).
         await asyncio.to_thread(self.prepare_generated)

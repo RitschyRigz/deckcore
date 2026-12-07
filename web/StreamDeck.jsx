@@ -29,6 +29,7 @@ import './deck.css'   // geteilte Deck-CSS (Editor .sd-* + Touch .t-*) — alle 
 // category/*,reorder,item,item/{bid}} (per-Deck). Live-Vorschau via SSE streamdeck:buttons.
 
 const ACTION_LABELS = {
+  plugin_page: '🧩 Plugin-Seite (Jukebox …)',   // Typ-Auswahl zeigt die Arten einzeln; hier fuer Karten/Listen
   multi: '🔀 Multi-Action (mehrere Aktionen auf einem Button)',
   events_action: '⭐ Action auslösen (aus Events & Actions)',
   process_action: '🟢 Prozess-Aktion (start/stop/toggle/mute)',
@@ -3230,6 +3231,8 @@ function ActionEditor({ action, options, onChange, replace, onPicked, title = '�
   const [picking, setPicking] = useState(false)
   const [pickMsg, setPickMsg] = useState(null)
   const [deckOpts, setDeckOpts] = useState(options.decks || [])   // Ziel-Deck-Liste (open_deck), lokal aktualisierbar
+  const [plugOpts, setPlugOpts] = useState(options.plugins || [])  // Plugin-Arten + Instanzen, nach „Neue Instanz" nachgeladen
+  useEffect(() => { setPlugOpts(options.plugins || []) }, [options.plugins])
   const [presetBusy, setPresetBusy] = useState(false)
   const [presetMsg, setPresetMsg] = useState(null)
   useEffect(() => { setDeckOpts(options.decks || []) }, [options.decks])
@@ -3406,7 +3409,7 @@ function ActionEditor({ action, options, onChange, replace, onPicked, title = '�
         </>
       )}
       {t === 'plugin_page' && (() => {
-        const p = (options.plugins || []).find((x) => x.kind === action.plugin) || { instances: [] }
+        const p = plugOpts.find((x) => x.kind === action.plugin) || { instances: [] }
         const insts = p.instances || []
         const inst = action.instance || (insts[0] || {}).id || ''
         const cur = insts.find((i) => i.id === inst) || {}
@@ -3414,13 +3417,31 @@ function ActionEditor({ action, options, onChange, replace, onPicked, title = '�
         const MODE_LABEL = { categories: 'Abschnitte mit Seitenleiste', replace: 'Raster', radial: 'Radial' }
         return (
           <>
-            {insts.length > 1 && (
+            {(insts.length > 1 || p.can_create) && (
               <div class="reward-row">
                 <span class="muted conn-label">Instanz</span>
-                <select class="reward-input" value={inst} onChange={(e) => onChange({ instance: e.currentTarget.value })}>
+                <select class="reward-input" value={inst} disabled={presetBusy}
+                        onChange={async (e) => {
+                          const v = e.currentTarget.value
+                          if (v !== '__new__') { onChange({ instance: v }); return }
+                          // Neue Instanz (Modell 6): eigene Seite + eigener Ordner; Ordner unten waehlen.
+                          setPresetBusy(true); setPresetMsg(null)
+                          try {
+                            const r = await postJSON('/api/streamdeck/plugin_instances', { plugin: action.plugin })
+                            if (!r || !r.key) throw new Error('nicht angelegt')
+                            const d = await getJSON('/api/streamdeck/registry')
+                            setPlugOpts((d.options && d.options.plugins) || [])
+                            onChange({ instance: r.key })
+                            setPresetMsg({ ok: true, t: '„' + r.label + '“ angelegt — Ordner unten wählen, dann speichern' })
+                          } catch (err) { setPresetMsg({ ok: false, t: 'Fehlgeschlagen: ' + (err.message || err) }) }
+                          setPresetBusy(false)
+                        }}>
                   {insts.map((i) => <option value={i.id}>{(i.icon || '') + ' ' + i.label}</option>)}
+                  {p.can_create && <option value="__new__">➕ Neue Instanz (eigener Ordner)</option>}
                 </select>
               </div>)}
+            {presetMsg && <p class={'muted sd-help ' + (presetMsg.ok ? 'ok' : 'err')}>{presetMsg.t}</p>}
+            {cur.created && <p class="muted sd-help">Eigene Instanz: Wird der letzte Button gelöscht oder auf eine andere Instanz gestellt, endet sie (Player und Ordnerwächter). Ordner und Dateien bleiben.</p>}
             <div class="reward-row">
               <span class="muted conn-label">Nach einer Aktion</span>
               <select class="so-delay"

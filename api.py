@@ -329,6 +329,34 @@ def build_streamdeck_router(
             raise HTTPException(status_code=code, detail=str(res.get("reason") or "invalid"))
         return JSONResponse(res)
 
+    @r.post("/api/streamdeck/plugin_instances")
+    async def streamdeck_plugin_instance_create(request: Request, body: dict = Body(default={})) -> JSONResponse:
+        """Neue Instanz einer Plugin-Art: {plugin, label?, library_dir?} -> {ok, key, deck, label}.
+        Zweiter Host: ``cockpit/main.py``."""
+        b = body or {}
+        res = await asyncio.to_thread(get_service(request).create_plugin_instance, str(b.get("plugin") or ""),
+                                      label=str(b.get("label") or ""), library_dir=str(b.get("library_dir") or ""))
+        if not res.get("ok"):
+            raise HTTPException(status_code=400, detail=str(res.get("reason") or "invalid"))
+        return JSONResponse(res)
+
+    @r.delete("/api/streamdeck/plugin_instances/{key}")
+    async def streamdeck_plugin_instance_remove(key: str, request: Request) -> JSONResponse:
+        """Angelegte Instanz beenden (nur ohne oeffnenden Button). Zweiter Host: ``cockpit/main.py``."""
+        res = await asyncio.to_thread(get_service(request).remove_plugin_instance, key)
+        if not res.get("ok"):
+            code = 404 if res.get("reason") == "unknown_instance" else 409
+            raise HTTPException(status_code=code, detail=str(res.get("reason") or "invalid"))
+        return JSONResponse(res)
+
+    @r.get("/api/streamdeck/library/{key}/cover/{track_id}")
+    def streamdeck_library_cover(key: str, track_id: str, request: Request) -> FileResponse:
+        """Cover eines Titels je Mediathek-Instanz. Zweiter Host: ``cockpit/main.py``."""
+        path = get_service(request).library_cover(key, track_id)
+        if path is None:
+            raise HTTPException(status_code=404, detail="Kein Cover vorhanden")
+        return FileResponse(path, headers={"Cache-Control": "private, max-age=300"})
+
     # ── Jukebox (Soundbibliothek + Audio-Player) ───────────────────────────────────────────
     @r.get("/api/jukebox/status")
     def jukebox_status(request: Request) -> JSONResponse:
