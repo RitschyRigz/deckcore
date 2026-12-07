@@ -18,6 +18,9 @@ Dateien (alle unter ``<runtime>/jukebox/``):
                 weitere Felder gehoeren dem Host (library()[i].meta); Aenderung nur ueber
                 update_track_meta (atomar, gesperrt)
   styles.json   {"styles": {"dance": {"label": "Tanz", "on_start": [..], "on_end": [..], "on_stop": [..]}}}
+                Ereignisse auf Ebene der Mediathek (``config.json -> events``, gleiche drei Schluessel)
+                gelten fuer jeden Titel, dessen Stil den Schluessel nicht selbst nennt; eine im Stil
+                ausdruecklich leere Liste schaltet das Ereignis fuer diesen Stil aus.
   state.json    zuletzt veroeffentlichter Zustand (fuer file_field-Monitore und Hosts)
 
 Stil-Felder ueber Start/Ende/Stop hinaus (alle optional, alle Daten):
@@ -2004,9 +2007,26 @@ class Jukebox:
             return False, "prepare_failed"
         return True, ""
 
-    def _fire(self, style: str, hook: str, rid: str, track: dict, reason: str = "") -> None:
+    EVENT_HOOKS = ("on_start", "on_end", "on_stop")
+
+    def hook_actions(self, style: str, hook: str) -> list:
+        """Actions eines Ereignisses fuer einen Stil: der Stil gewinnt, wenn er den Schluessel nennt
+        (auch eine leere Liste = fuer diesen Stil aus); sonst die Ebene der Mediathek
+        (``config.json -> events``, nur Start/Ende/Stop). ``on_prepare`` bleibt reine Stil-Sache."""
         spec = self.styles().get(style) if style else None
-        actions = (spec or {}).get(hook) if isinstance(spec, dict) else None
+        if isinstance(spec, dict) and hook in spec:
+            return list(spec.get(hook) or [])
+        if hook not in self.EVENT_HOOKS:
+            return []
+        try:
+            events = (self.config() or {}).get("events")
+        except Exception:  # noqa: BLE001 - Config ist Daten, nie ein Hindernis
+            events = None
+        acts = events.get(hook) if isinstance(events, dict) else None
+        return [a for a in acts if isinstance(a, dict)] if isinstance(acts, list) else []
+
+    def _fire(self, style: str, hook: str, rid: str, track: dict, reason: str = "") -> None:
+        actions = self.hook_actions(style, hook)
         if not actions:
             return
         ctx = {"jukebox": {"request_id": rid, "style": style, "track": track.get("id"),

@@ -146,7 +146,9 @@ def test_page_settings_at_the_button_write_into_the_instance_not_the_deck_file(t
     svc = _service(rt, lib)
     svc.adopt_plugin_page("jukebox")
     st = svc.plugin_settings("jukebox")
-    assert st["ok"] and {g["id"] for g in st["groups"]} == {"source", "content", "page", "tech"}
+    assert st["ok"] and {"source", "content", "page", "tech"} <= {g["id"] for g in st["groups"]}
+    # Anbindungen/Ereignisse nur, wenn der Host sie anmeldet (Bauabschnitt 4)
+    assert not [f for f in st["fields"] if f["group"] in ("connections", "events")]
     ids = {f["id"] for f in st["fields"]}
     assert {"library_dir", "deck_view", "layout.button_size", "page_label", "audio_device"} <= ids
     assert "mpv_path" not in ids                     # Technik nur, was die Instanz kennt

@@ -1730,6 +1730,8 @@ class DeckCoreService:
         self._plugin_page_ids: dict[str, str] = {}
         # Seiten-Plugins ohne Mediathek (z. B. Raid: Seite aus Live-Daten), Schluessel = Instanz.
         self._page_plugins: dict[str, dict] = {}
+        # Anbindungen je Instanz, vom Host angemeldet (Modell 10): Instanz -> {"specs": [...], "events": bool}
+        self._connections: dict[str, dict] = {}
         self._look: dict = dict(_LOOK_DEFAULT)     # globaler Deck-„Look" (Kachel-Stil-Default/Druck/Ordner)
         self._tick = float(_TICK_SEC)              # globale Aktualisierungs-Rate (einstellbar)
         self._snap_t = -1e9                        # monotonic des letzten Auto-Snapshots (Backup-Drossel)
@@ -6474,6 +6476,7 @@ class DeckCoreService:
         """Instanz abmelden: Waechter beenden, Player stoppen, Seite und erzeugte Tasten entfernen.
         Laufzeitordner und Medien bleiben auf der Platte. Rueckgabe = (Mediathek, entfernte Tasten)."""
         entry = self._libraries.pop(str(key), None)
+        self._connections.pop(str(key), None)
         if entry is None:
             return None, 0
         lib = entry["get"]()
@@ -7195,6 +7198,9 @@ class DeckCoreService:
             if f in cfg:
                 values[f] = ([str(x) for x in cfg.get(f) or []] if typ == "list" else str(cfg.get(f) or ""))
         values.update(self._plugin_page_field_values(key, deck))
+        conn_fields, conn_values = self._connection_fields(key)
+        fields += conn_fields
+        values.update(conn_values)
         for f in fields:
             if f["id"] in (entry.get("field_help") or {}):
                 f["help"] = entry["field_help"][f["id"]]
@@ -7261,7 +7267,123 @@ class DeckCoreService:
 
     PLUGIN_GROUPS = ({"id": "source", "label": "Quelle"}, {"id": "content", "label": "Inhalt"},
                      {"id": "page", "label": "Seite (Design)", "help": "Gilt für jeden Button, der diese Seite öffnet."},
+                     {"id": "connections", "label": "Anbindungen",
+                      "help": "Was diese Instanz im Cockpit auslöst. Schalter wirken ab dem nächsten Auftrag: "
+                              "ein wartender Auftrag lässt sich weiter per zweitem Druck zurückziehen, eine laufende "
+                              "Wiedergabe behält ihre Reservierung bis zum Ende."},
+                     {"id": "events", "label": "Ereignisse",
+                      "help": "Deck-Aktionen für jeden Titel. Eine Kategorie mit eigenem Wert (styles.json) gilt "
+                              "statt dessen; eine dort leere Liste schaltet das Ereignis für sie aus."},
                      {"id": "tech", "label": "Technik", "collapsed": True})
+
+    # ── Anbindungen (Strang deck-plugins-20261207-01, Bauabschnitt 4, Modell 10) ─────────────────
+    # Der Host meldet je Instanz an, was angeschlossen ist: *schaltbar* (Wert in der Instanz-Config
+    # ``connections``) oder *immer an* (nur Anzeige). ``requires``: ein Schalter setzt einen anderen
+    # voraus — beim Speichern abgelehnt, beim Einlesen durchgesetzt (der vorausgesetzte gilt als an).
+    CONNECTION_KINDS = ("switch", "always")
+    EVENT_FIELDS = (("on_start", "Bei Start"), ("on_end", "Bei Ende"), ("on_stop", "Bei Stopp"))
+
+    def register_connections(self, key: str, specs: "Sequence[dict]", *, events: bool = False) -> None:
+        """Anbindungen einer Instanz anmelden (ersetzt eine fruehere Anmeldung). Je Eintrag ``id``,
+        ``label``, ``help``, ``kind`` (``switch``/``always``), bei Schaltern ``default`` (gilt ohne
+        Wert in der Config) und optional ``requires`` (ID eines Schalters). ``events``: die Instanz
+        bietet Ereignisse (Start/Ende/Stopp) auf Ebene des Buttons an."""
+        out = []
+        for s in specs or []:
+            sid = str((s or {}).get("id") or "").strip()
+            kind = str((s or {}).get("kind") or "switch")
+            if not sid or kind not in self.CONNECTION_KINDS:
+                continue
+            out.append({"id": sid, "label": str(s.get("label") or sid), "help": str(s.get("help") or ""),
+                        "kind": kind, "default": bool(s.get("default", False)),
+                        "requires": str(s.get("requires") or "").strip()})
+        self._connections[str(key)] = {"specs": out, "events": bool(events)}
+
+    def connection_values(self, key: str) -> dict:
+        """Wirksame Schalter einer Instanz (ID -> bool): Wert der Config, sonst Vorgabe der Anmeldung;
+        ein Schalter, den ein eingeschalteter voraussetzt, gilt als an (Einlesen, Codex R4 F10).
+        Ohne Anmeldung leer."""
+        reg = self._connections.get(str(key))
+        if not reg:
+            return {}
+        entry = self._libraries.get(str(key))
+        try:
+            raw = ((entry["get"]().config() or {}).get("connections") if entry else None)
+        except Exception:  # noqa: BLE001 - Config ist Daten, nie ein Hindernis
+            raw = None
+        raw = raw if isinstance(raw, dict) else {}
+        vals = {s["id"]: (raw[s["id"]] if isinstance(raw.get(s["id"]), bool) else s["default"])
+                for s in reg["specs"] if s["kind"] == "switch"}
+        for s in reg["specs"]:
+            req = s["requires"]
+            if s["kind"] == "switch" and vals.get(s["id"]) and req in vals and not vals[req]:
+                log.warning("Anbindung %s/%s setzt %s voraus — gilt als an", key, s["id"], req)
+                vals[req] = True
+        return vals
+
+    def _connection_fields(self, key: str) -> "tuple[list[dict], dict]":
+        reg = self._connections.get(str(key))
+        if not reg:
+            return [], {}
+        labels = {s["id"]: s["label"] for s in reg["specs"]}
+        fields, values = [], {}
+        eff = self.connection_values(key)
+        for s in reg["specs"]:
+            fid = "conn." + s["id"]
+            help_ = s["help"]
+            if s["requires"]:
+                help_ = (help_ + " " if help_ else "") + f"Setzt „{labels.get(s['requires'], s['requires'])}“ voraus."
+            if s["kind"] == "always":
+                fields.append({"id": fid, "group": "connections", "type": "info", "label": s["label"],
+                               "help": help_, "text": "immer an"})
+                continue
+            fields.append({"id": fid, "group": "connections", "type": "bool", "label": s["label"], "help": help_})
+            values[fid] = bool(eff.get(s["id"]))
+        if reg["events"]:
+            entry = self._libraries.get(str(key))
+            try:
+                ev = ((entry["get"]().config() or {}).get("events") if entry else None)
+            except Exception:  # noqa: BLE001
+                ev = None
+            ev = ev if isinstance(ev, dict) else {}
+            for hook, label in self.EVENT_FIELDS:
+                fields.append({"id": "events." + hook, "group": "events", "type": "actions", "label": label})
+                values["events." + hook] = [a for a in ev.get(hook) or [] if isinstance(a, dict)]
+        return fields, values
+
+    def _connection_patch(self, key: str, values: dict, offered: dict) -> "tuple[Optional[dict], str]":
+        """(Config-Patch, Fehler) fuer die Felder der Gruppen Anbindungen/Ereignisse."""
+        reg = self._connections.get(str(key)) or {"specs": []}
+        specs = {s["id"]: s for s in reg["specs"]}
+        conn = {k[5:]: v for k, v in values.items() if offered[k]["group"] == "connections"}
+        events = {k[7:]: v for k, v in values.items() if offered[k]["group"] == "events"}
+        patch: dict = {}
+        if conn:
+            for cid, v in conn.items():
+                if specs[cid]["kind"] != "switch":
+                    return None, f"read_only: {specs[cid]['label']}"
+                if not isinstance(v, bool):
+                    return None, f"invalid_value: {specs[cid]['label']} (an/aus erwartet)"
+            merged = dict(self.connection_values(key))
+            merged.update(conn)
+            for s in specs.values():
+                if s["kind"] == "switch" and merged.get(s["id"]) and s["requires"] in merged \
+                        and not merged[s["requires"]]:
+                    return None, (f"invalid_value: „{s['label']}“ setzt „{specs[s['requires']]['label']}“ voraus")
+            patch["connections"] = merged
+        if events:
+            entry = self._libraries[str(key)]
+            try:
+                cur = (entry["get"]().config() or {}).get("events")
+            except Exception:  # noqa: BLE001
+                cur = None
+            merged_ev = dict(cur) if isinstance(cur, dict) else {}
+            for hook, acts in events.items():
+                if not isinstance(acts, list) or not all(isinstance(a, dict) for a in acts):
+                    return None, f"invalid_value: {offered['events.' + hook]['label']} (Aktionsliste erwartet)"
+                merged_ev[hook] = [a for a in acts if str(a.get("type") or "").strip() not in ("", "none")]
+            patch["events"] = merged_ev
+        return patch, ""
 
     def _page_plugin_settings(self, key: str) -> dict:
         """Einstellungen eines Seiten-Plugins: die Felder des Hosts plus die Seite (Design)."""
@@ -7317,6 +7439,9 @@ class DeckCoreService:
             else:
                 cfg_patch[k] = str(v or "").strip()
         page_vals = {k: v for k, v in values.items() if offered[k]["group"] == "page"}
+        conn_patch, why = self._connection_patch(key, values, offered)
+        if conn_patch is None:
+            return {"ok": False, "reason": why}
         if "library_dir" in cfg_patch:
             if not cfg_patch["library_dir"]:
                 return {"ok": False, "reason": "invalid_value: Ordner leer"}
@@ -7333,6 +7458,10 @@ class DeckCoreService:
             res = self._apply_page_settings(cur["deck_id"], page_vals)
             if not res.get("ok"):
                 return res
+        if conn_patch:
+            # Anbindungen und Ereignisse: Wirkung ab dem naechsten Auftrag, keine Tasten-Folgen.
+            if not self._plugin_write_config(lib, **conn_patch):
+                return {"ok": False, "reason": "config_not_written"}
         if cfg_patch:
             if not self._plugin_write_config(lib, **cfg_patch):
                 return {"ok": False, "reason": "config_not_written"}

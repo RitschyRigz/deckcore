@@ -1061,7 +1061,7 @@ function ItemInspector({ deck, item, onReload }) {
 function DeckItemInspector({ deck, item, btn, options, onReload, onClose, onNavigateDeck }) {
   const [folderBusy, setFolderBusy] = useState(false)
   if (!item) return <ItemInspector deck={deck} item={null} onReload={onReload} />
-  if (btn && btn.generated) return <GeneratedInspector btn={btn} onReload={onReload} onClose={onClose} />
+  if (btn && btn.generated) return <GeneratedInspector btn={btn} onReload={onReload} onClose={onClose} options={options} />
   // Schon ein Ordner-Öffnen-Button? Dann nicht nochmal „in Ordner umwandeln" anbieten.
   const isFolderOpener = !!(btn && btn.action && (btn.action.type === 'open_deck' || btn.action.type === 'plugin_page'))
   // Vorhandene Ordner (außer diesem Deck) → „verschieben in"-Auswahl. Funktioniert in BEIDEN Editoren
@@ -1128,7 +1128,7 @@ function DeckItemInspector({ deck, item, btn, options, onReload, onClose, onNavi
 // Vom Ordner erzeugte Taste (Richard 07.12.2026): die Mediathek ist die Haupttaste, ihre Tasten folgen
 // dem Schema — Einstellungen je Taste gibt es nicht (sie lebte nur bis zum naechsten Neustart). Statt
 // Platzierung/Funktion zeigt der Inspektor, woher die Taste kommt, und die Karte der Mediathek.
-function GeneratedInspector({ btn, onReload, onClose }) {
+function GeneratedInspector({ btn, onReload, onClose, options }) {
   const owner = String(btn.generated || '')
   return (
     <div class="sd-deck-inspect-panel">
@@ -1140,7 +1140,7 @@ function GeneratedInspector({ btn, onReload, onClose }) {
         Diese Taste legt <b>{owner}</b> selbst an: sie kommt und geht mit den Dateien und folgt den Einstellungen
         unten. Position, Aussehen und Inhalt werden dort für alle Tasten dieser Quelle eingestellt, nicht je Taste.
       </p>
-      <PluginSettings instKey={owner} onReload={onReload}
+      <PluginSettings instKey={owner} onReload={onReload} options={options}
                       fallback={<LibraryCard libKey={owner} onReload={onReload}
                                              fallback={<p class="muted sd-help" style="margin:8px 0 0">Diese Seite wird bei jedem Laden neu erzeugt und hat keine eigenen Einstellungen.</p>} />} />
     </div>
@@ -2340,7 +2340,7 @@ const CARD_FIELD_LABELS = {
 // Plugin-Einstellungen (Strang deck-plugins-20261207-01): generischer Schema-Renderer — der Server
 // nennt Gruppen und Felder (Typ, Grenzen, Auswahl), das Frontend kennt keine Plugin-Art. Speichert
 // direkt in die Instanz (gilt für jeden Button dieser Instanz), unabhängig vom Button-Speichern.
-function PluginSettings({ instKey, onReload, fallback }) {
+function PluginSettings({ instKey, onReload, fallback, options }) {
   const url = '/api/streamdeck/plugin/' + encodeURIComponent(instKey || '')
   const [st, setSt] = useState(null)
   const [draft, setDraft] = useState({})
@@ -2425,6 +2425,33 @@ function PluginSettings({ instKey, onReload, fallback }) {
         {bad[f.id] && <span class="msg small err">kein gültiges JSON — wird so nicht gespeichert</span>}
       </span>
     }
+    if (f.type === 'info') return <span class="muted" style="flex:1">✓ {f.text || 'immer an'}</span>
+    if (f.type === 'actions') {
+      // Ereignis auf Ebene des Buttons: Liste normaler Deck-Aktionen (wie Schritte einer Multi-Aktion).
+      const steps = Array.isArray(v) ? v : []
+      const setSteps = (next) => set(f.id, next)
+      return <span style="display:flex;flex-direction:column;gap:6px;flex:1">
+        {steps.map((step, i) => (
+          <div key={i} class="sd-substep">
+            <div class="sd-substep-head">
+              <span class="muted">Aktion {i + 1}</span>
+              <span style="flex:1" />
+              {i > 0 && <button class="btn ghost small" title="nach oben"
+                          onClick={() => { const n = steps.slice(); [n[i - 1], n[i]] = [n[i], n[i - 1]]; setSteps(n) }}>↑</button>}
+              {i < steps.length - 1 && <button class="btn ghost small" title="nach unten"
+                          onClick={() => { const n = steps.slice(); [n[i + 1], n[i]] = [n[i], n[i + 1]]; setSteps(n) }}>↓</button>}
+              <button class="btn ghost small danger" title="Aktion entfernen"
+                      onClick={() => setSteps(steps.filter((_, j) => j !== i))}>✕</button>
+            </div>
+            <ActionEditor action={step} options={options || {}}
+              onChange={(patch) => { const n = steps.slice(); n[i] = { ...step, ...patch }; setSteps(n) }}
+              replace={(full) => { const n = steps.slice(); n[i] = full; setSteps(n) }} />
+          </div>
+        ))}
+        {!steps.length && <span class="muted">— keine</span>}
+        <span><button class="btn ghost small" onClick={() => setSteps([...steps, { type: 'none' }])}>➕ Aktion</button></span>
+      </span>
+    }
     if (f.type === 'theme') return <span style="flex:1">
       <DeckThemeEditor deck={{ id: st.deck_id, theme: v || null }} onPush={(th) => set(f.id, th)} />
     </span>
@@ -2465,7 +2492,7 @@ function PluginSettings({ instKey, onReload, fallback }) {
         {msg && <span class={'msg small ' + (msg.ok ? 'ok' : 'err')}>{msg.t}</span>}
       </div>
       {/* Weitere Quellen derselben Seite (z. B. Clips neben TTS): je Quelle eigene Einstellungen. */}
-      {(st.sources || []).map((s) => <PluginSettings key={s.id} instKey={s.id} onReload={onReload} />)}
+      {(st.sources || []).map((s) => <PluginSettings key={s.id} instKey={s.id} onReload={onReload} options={options} />)}
     </div>
   )
 }
@@ -3521,7 +3548,7 @@ function ActionEditor({ action, options, onChange, replace, onPicked, onDraft, t
             </div>
             <p class="muted sd-help">Öffnet die Seite des Plugins. Die Werkzeugleiste (Stop, Suche …) lässt die Seite immer offen.
               Die Einstellungen unten gehören der Instanz und gelten für jeden Button, der sie öffnet.</p>
-            <PluginSettings instKey={inst} />
+            <PluginSettings instKey={inst} options={options} />
           </>
         )
       })()}
