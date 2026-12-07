@@ -25,7 +25,7 @@ class FolderLib:
         self.by_dir, self._styles, self.cfg = dict(by_dir), dict(styles), dict(cfg)
 
     def scan(self):
-        pass
+        self.scans = getattr(self, "scans", 0) + 1
 
     def library(self, refresh=True):
         return list(self.by_dir.get(self.cfg.get("library_dir"), []))
@@ -189,3 +189,70 @@ def test_single_source_kinds_show_their_obs_source_as_a_tech_field(tmp_path):
     assert st["values"]["obs_source"] == "Video Stage"
     assert svc.set_plugin_settings("videobox", {"obs_source": "Video Stage 2"})["values"]["obs_source"] == "Video Stage 2"
     assert vids.cfg["obs_source"] == "Video Stage 2"
+
+
+def _new_opener(svc, bid="neu_nipples"):
+    """Frisch angelegter Plugin-Button ohne eigene Wahl: folgt dem Seitenstandard."""
+    svc._buttons.append({"id": bid, "label": "Nipples", "action": {"type": "plugin_page", "plugin": "nipples"},
+                         "monitor": {"type": "none"}, "states": [], "default": {"icon": "🔘"}})
+    return next(b for b in svc.registry()["buttons"] if b["id"] == bid)["action"]
+
+
+def test_page_default_is_the_effective_behaviour_of_the_old_opener(tmp_path):
+    """F01 (Codex R12): folder_tts hatte keinen eigenen Schliesswert und blieb offen. Die Seite
+    bekommt denselben wirksamen Wert; ein neuer Button ohne eigene Wahl springt nicht zurueck."""
+    rt = tmp_path / "rt"
+    tts, clip, _ = _libs(tmp_path)
+    svc = _service(rt, tts, clip)
+    svc.adopt_plugin_page("ttsbox")
+    assert tts.cfg["page"]["close_on_action"] is False and tts.cfg["page"]["mode"] == "categories"
+    act = _new_opener(svc)
+    assert act["page_close"] is False and act["page_mode"] == "categories"
+    svc2 = _service(rt, tts, clip, legacy=False)
+    assert _new_opener(svc2, "neu2")["page_close"] is False
+
+
+def test_prepared_plugin_opener_defines_the_page_default_before_the_data_step(tmp_path):
+    """F01 (Codex R12), Reihenfolge Apply vor Datenschritt: der Oeffner ist schon Plugin-Button."""
+    rt = tmp_path / "rt"
+    tts, clip, _ = _libs(tmp_path)
+    svc = _service(rt, tts, clip)
+    btn = next(b for b in svc._buttons if b["id"] == "folder_tts")
+    btn["action"] = {"type": "plugin_page", "plugin": "nipples", "instance": "ttsbox",
+                     "mode": "categories", "close_on_action": False}
+    res = svc.adopt_plugin_page("ttsbox")
+    assert res["ok"] and res["page_written"]
+    assert tts.cfg["page"]["close_on_action"] is False
+    assert _new_opener(svc)["page_close"] is False
+
+
+def test_file_patterns_of_the_clip_source_are_a_list_and_a_deliberate_rescan(tmp_path):
+    """F02 (Codex R12): die Dateimuster der Clips stehen am Button (Technik, Liste); eine
+    Aenderung ist ein Abgleich. Seite und TTS-Quelle bleiben."""
+    rt = tmp_path / "rt"
+    tts, clip, _ = _libs(tmp_path)
+    clip.cfg["include"] = ["short_*/video.mp4"]
+    svc = _service(rt, tts, clip)
+    svc.adopt_plugin_page("ttsbox")
+    st = svc.plugin_settings("clipbox")
+    assert {"id": "include", "group": "tech", "type": "list", "label": "Dateimuster (eins je Zeile)"} in st["fields"]
+    assert st["values"]["include"] == ["short_*/video.mp4"]
+    cats, scans = list(svc._deck("tts")["categories"]), getattr(clip, "scans", 0)
+    out = svc.set_plugin_settings("clipbox", {"include": ["short_*/video.mp4", " *_reel/video.mp4 ", ""]})
+    assert out["ok"] and out["values"]["include"] == ["short_*/video.mp4", "*_reel/video.mp4"]
+    assert clip.cfg["include"] == ["short_*/video.mp4", "*_reel/video.mp4"] and getattr(clip, "scans", 0) > scans
+    assert svc._deck("tts")["categories"] == cats and tts.cfg["library_dir"].endswith("tts_a")
+    assert svc.set_plugin_settings("clipbox", {"include": "short_*"})["ok"] is False   # Liste erwartet
+    assert "include" not in [f["id"] for f in svc.plugin_settings("ttsbox")["fields"]]  # nur wo die Config es traegt
+
+
+def test_host_hint_is_shown_at_its_field(tmp_path):
+    tts, clip, _ = _libs(tmp_path)
+    svc = DeckCoreService(Bus(), runtime_dir=tmp_path / "rt", default_buttons=[])
+    pop = functools.partial(svc.populate_library, tts, prefix="tts_", meta_prefix="_ttsbox",
+                            action_type="ttsbox", monitor_type="ttsbox_state")
+    svc.register_library("ttsbox", lambda: tts, pop, prefix="tts_", meta_prefix="_ttsbox", action_type="ttsbox",
+                         monitor_type="ttsbox_state", field_help={"library_dir": "nur das Archiv des Alert-Servers"},
+                         **NIPPLES)
+    f = next(f for f in svc.plugin_settings("ttsbox")["fields"] if f["id"] == "library_dir")
+    assert f["help"] == "nur das Archiv des Alert-Servers"

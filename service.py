@@ -6192,7 +6192,8 @@ class DeckCoreService:
                          fallback_icon: str = "🎵", description: str = "",
                          picks: "Optional[Sequence[str]]" = None, plugin: str = "",
                          integration: bool = True, bind: "Optional[dict]" = None,
-                         plugin_label: str = "", plugin_icon: str = "") -> None:
+                         plugin_label: str = "", plugin_icon: str = "",
+                         field_help: "Optional[dict]" = None) -> None:
         """Mediathek beim Ordnerwaechter anmelden. ``get_instance()`` liefert die Instanz
         (``deckcore.jukebox.Jukebox`` oder kompatibel), ``populate(deck_id)`` leitet die
         Tasten ab (typisch ein ``functools.partial`` auf ``populate_library``); ``prefix``/
@@ -6222,7 +6223,8 @@ class DeckCoreService:
         Name der Mediathek ist (z. B. Art „Nipples" mit den Quellen TTS und Clips). Mehrere
         Mediatheken derselben Art mit derselben ``deck_id`` sind EINE Seite mit mehreren Quellen:
         die zuerst angemeldete besitzt Seite, Design und Abschnittsfolge, die weiteren sind Quellen
-        mit eigenen Einstellungen (Modell 1, Codex R1 F02)."""
+        mit eigenen Einstellungen (Modell 1, Codex R1 F02). ``field_help``: Hinweis je Feld der
+        Einstellungen (Feld-ID -> Text), z. B. eine Betriebsgrenze der Quelle (Codex R12)."""
         entry = self._libraries.get(key) or {}
         if picks:
             pick_list = tuple(dict.fromkeys(str(p).strip().lower() for p in picks if str(p).strip()))
@@ -6238,7 +6240,8 @@ class DeckCoreService:
                                 "description": str(description or ""), "picks": pick_list,
                                 "plugin": str(plugin or "").strip(), "bind": dict(bind or {}),
                                 "plugin_label": str(plugin_label or "").strip(),
-                                "plugin_icon": str(plugin_icon or "").strip()}
+                                "plugin_icon": str(plugin_icon or "").strip(),
+                                "field_help": {str(k): str(v) for k, v in (field_help or {}).items() if v}}
         self.register_generated_prefix(str(prefix), key)
         self._pass_scan_gate(self._libraries[key])
         if action_type and integration:
@@ -6795,7 +6798,10 @@ class DeckCoreService:
     PLUGIN_PAGE_MODES = (("categories", "Abschnitte mit Seitenleiste"), ("replace", "Raster"))
     PLUGIN_TECH_FIELDS = (("audio_device", "text", "Audio-Gerät (Name oder Teil davon)"),
                           ("obs_source", "text", "OBS-Quelle (Name)"),
-                          ("mpv_path", "file", "mpv-Pfad (leer = automatisch)"))
+                          ("mpv_path", "file", "mpv-Pfad (leer = automatisch)"),
+                          ("include", "list", "Dateimuster (eins je Zeile)"))
+    # Felder, deren Aenderung ein bewusster Abgleich ist (Lauf durch den Ordner, Tasten neu).
+    PLUGIN_RESCAN_FIELDS = ("library_dir", "include")
 
     def _plugin_libs(self, kind: str = "") -> list[str]:
         """Instanz-Schluessel mit Plugin-Art (in Anmeldereihenfolge, erst Mediatheken, dann
@@ -6914,6 +6920,15 @@ class DeckCoreService:
                    if isinstance(b.get(k), dict) and b[k].get("type") == "open_deck"
                    and str(b[k].get("deck") or "") == did)
 
+    @staticmethod
+    def _opener_behaviour(a: dict) -> tuple[str, bool]:
+        """Wirksames Verhalten eines Ordner-Oeffners: ohne eigene Wahl Raster und offen nach einer
+        Aktion (Radial schloss) — dieselbe Regel fuer den umgewandelten Oeffner und den
+        Seitenstandard (F11 Codex R6, F01 Codex R12)."""
+        mode = a.get("mode") or "replace"
+        close = a["close_on_action"] if isinstance(a.get("close_on_action"), bool) else mode == "radial"
+        return mode, close
+
     def _adopt_plugin_openers(self, key: str, did: str) -> int:
         """``open_deck`` (kurz/lang) auf die Plugin-Seite ``did`` -> ``plugin_page`` derselben Instanz;
         Modus und Schliessen-Verhalten bleiben. Rueckgabe = Anzahl umgewandelter Aktionen."""
@@ -6928,8 +6943,7 @@ class DeckCoreService:
                     # Wirksames Verhalten des alten Oeffners bleibt ausdruecklich (F11, Codex R6): ein
                     # Ordner-Oeffner ohne eigene Wahl war Raster und blieb nach einer Aktion offen
                     # (Radial schloss) — ohne diese Werte wuerde er den Seitenstandard erben.
-                    mode = a.get("mode") or "replace"
-                    close = a["close_on_action"] if isinstance(a.get("close_on_action"), bool) else mode == "radial"
+                    mode, close = self._opener_behaviour(a)
                     b[k] = {"type": "plugin_page", "plugin": kind, "instance": str(key),
                             "mode": mode, "close_on_action": close}
                     n += 1
@@ -7050,15 +7064,29 @@ class DeckCoreService:
             # Erst die Seite sicher in der Instanz, dann die Oeffner: ohne bestaetigte Seite bleibt
             # der Altstand unveraendert (F13, Codex R5).
             values = self._plugin_page_values(deck)
-            # Standard der Seite = Verhalten des bisherigen Oeffners (Ansicht, Schliessen nach Titel).
-            first = next((b[k] for b in self._buttons for k in ("action", "long_action")
-                          if isinstance(b.get(k), dict) and b[k].get("type") == "open_deck"
-                          and str(b[k].get("deck") or "") == did), None)
-            if first:
-                if first.get("mode") in {m for m, _l in self.PLUGIN_PAGE_MODES}:
-                    values["mode"] = first["mode"]
-                if isinstance(first.get("close_on_action"), bool):
-                    values["close_on_action"] = first["close_on_action"]
+            # Standard der Seite = WIRKSAMES Verhalten des bisherigen Oeffners (Ansicht, Schliessen
+            # nach Titel) — ein Ordner-Oeffner ohne eigene Wahl blieb offen (F01, Codex R12). Ein schon
+            # vorbereiteter Plugin-Oeffner derselben Instanz (Apply-Skript vor dem Datenschritt) zaehlt
+            # mit seinen ausdruecklichen Werten.
+            modes = {m for m, _l in self.PLUGIN_PAGE_MODES}
+            for b in self._buttons:
+                acts = [b[k] for k in ("action", "long_action") if isinstance(b.get(k), dict)]
+                legacy = next((a for a in acts if a.get("type") == "open_deck"
+                               and str(a.get("deck") or "") == did), None)
+                if legacy is not None:
+                    mode, close = self._opener_behaviour(legacy)
+                    if mode in modes:
+                        values["mode"] = mode
+                    values["close_on_action"] = close
+                    break
+                prepared = next((a for a in acts if a.get("type") == "plugin_page"
+                                 and self._plugin_instance(a) == str(key)), None)
+                if prepared is not None:
+                    if prepared.get("mode") in modes:
+                        values["mode"] = prepared["mode"]
+                    if isinstance(prepared.get("close_on_action"), bool):
+                        values["close_on_action"] = prepared["close_on_action"]
+                    break
             if not self._plugin_write_config(lib, page=values):
                 return {"ok": False, "reason": "page_not_written", "deck": did}
             page_written = True
@@ -7160,10 +7188,13 @@ class DeckCoreService:
             if f in cfg:
                 fields.append({"id": f, "group": "tech", "type": typ, "label": label})
         values = {"library_dir": str(cfg.get("library_dir") or ""), **card["values"]}
-        for f, _t, _l in self.PLUGIN_TECH_FIELDS:
+        for f, typ, _l in self.PLUGIN_TECH_FIELDS:
             if f in cfg:
-                values[f] = str(cfg.get(f) or "")
+                values[f] = ([str(x) for x in cfg.get(f) or []] if typ == "list" else str(cfg.get(f) or ""))
         values.update(self._plugin_page_field_values(key, deck))
+        for f in fields:
+            if f["id"] in (entry.get("field_help") or {}):
+                f["help"] = entry["field_help"][f["id"]]
         source_of = None
         if owner != key:
             om = self._library_meta(owner)
@@ -7272,7 +7303,16 @@ class DeckCoreService:
         entry = self._libraries[str(key)]
         lib = entry["get"]()
         card_vals = {k: v for k, v in values.items() if offered[k]["group"] == "content"}
-        cfg_patch = {k: str(v or "").strip() for k, v in values.items() if offered[k]["group"] in ("source", "tech")}
+        cfg_patch = {}
+        for k, v in values.items():
+            if offered[k]["group"] not in ("source", "tech"):
+                continue
+            if offered[k]["type"] == "list":
+                if not isinstance(v, list):
+                    return {"ok": False, "reason": f"invalid_value: {offered[k]['label']} (Liste erwartet)"}
+                cfg_patch[k] = [str(x).strip() for x in v if str(x).strip()]
+            else:
+                cfg_patch[k] = str(v or "").strip()
         page_vals = {k: v for k, v in values.items() if offered[k]["group"] == "page"}
         if "library_dir" in cfg_patch:
             if not cfg_patch["library_dir"]:
@@ -7293,8 +7333,9 @@ class DeckCoreService:
         if cfg_patch:
             if not self._plugin_write_config(lib, **cfg_patch):
                 return {"ok": False, "reason": "config_not_written"}
-            # Neuer Ordner = bewusster Abgleich (Lauf durch den Ordner), Technik ohne Tasten-Folgen.
-            if "library_dir" in cfg_patch:
+            # Neuer Ordner oder neue Dateimuster = bewusster Abgleich (Lauf durch den Ordner),
+            # uebrige Technik ohne Tasten-Folgen.
+            if any(f in cfg_patch for f in self.PLUGIN_RESCAN_FIELDS):
                 self._library_populate(entry, cur["deck_id"], rescan=True)
                 self._save(); self._schedule_recompute(); self._publish_cfg()
         return self.plugin_settings(key)
