@@ -7282,6 +7282,23 @@ class DeckCoreService:
     # voraus — beim Speichern abgelehnt, beim Einlesen durchgesetzt (der vorausgesetzte gilt als an).
     CONNECTION_KINDS = ("switch", "always")
     EVENT_FIELDS = (("on_start", "Bei Start"), ("on_end", "Bei Ende"), ("on_stop", "Bei Stopp"))
+    # Seitenoeffner navigieren nur beim lokalen Druck am Tablet; als Ereignis-Aktion blieben sie
+    # ohne Wirkung (F21, Codex R15) — auch geschachtelt in einer Multi-Aktion.
+    NAV_ONLY_ACTIONS = ("open_deck", "plugin_page")
+
+    def plugin_kind(self, key: str) -> str:
+        """Plugin-Art einer Instanz (z. B. ``jukebox`` fuer eine angelegte zweite Jukebox), sonst leer."""
+        entry = self._libraries.get(str(key)) or self._page_plugins.get(str(key)) or {}
+        return str(entry.get("plugin") or "")
+
+    @classmethod
+    def _nav_only_in(cls, actions) -> bool:
+        for a in actions or []:
+            if not isinstance(a, dict):
+                continue
+            if str(a.get("type") or "") in cls.NAV_ONLY_ACTIONS or cls._nav_only_in(a.get("steps")):
+                return True
+        return False
 
     def register_connections(self, key: str, specs: "Sequence[dict]", *, events: bool = False) -> None:
         """Anbindungen einer Instanz anmelden (ersetzt eine fruehere Anmeldung). Je Eintrag ``id``,
@@ -7381,6 +7398,9 @@ class DeckCoreService:
             for hook, acts in events.items():
                 if not isinstance(acts, list) or not all(isinstance(a, dict) for a in acts):
                     return None, f"invalid_value: {offered['events.' + hook]['label']} (Aktionsliste erwartet)"
+                if self._nav_only_in(acts):
+                    return None, (f"invalid_value: {offered['events.' + hook]['label']} — ein Seitenöffner "
+                                  "wirkt nur am Tablet, nicht als Ereignis")
                 merged_ev[hook] = [a for a in acts if str(a.get("type") or "").strip() not in ("", "none")]
             patch["events"] = merged_ev
         return patch, ""

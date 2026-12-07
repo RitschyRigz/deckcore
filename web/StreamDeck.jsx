@@ -2443,7 +2443,7 @@ function PluginSettings({ instKey, onReload, fallback, options }) {
               <button class="btn ghost small danger" title="Aktion entfernen"
                       onClick={() => setSteps(steps.filter((_, j) => j !== i))}>✕</button>
             </div>
-            <ActionEditor action={step} options={options || {}}
+            <ActionEditor action={step} options={options || {}} serverOnly
               onChange={(patch) => { const n = steps.slice(); n[i] = { ...step, ...patch }; setSteps(n) }}
               replace={(full) => { const n = steps.slice(); n[i] = full; setSteps(n) }} />
           </div>
@@ -3302,7 +3302,11 @@ function StateMapEditor({ map, eaActions, onChange }) {
   )
 }
 
-function ActionEditor({ action, options, onChange, replace, onPicked, onDraft, title = '⚡ Aktion', hint = '— was beim Tastendruck passiert' }) {
+// Seitenoeffner navigieren nur am Tablet beim lokalen Druck; als serverseitig ausgefuehrte Aktion (Ereignisse,
+// Stil-Aktionen) bleiben sie ohne Wirkung und duerfen dort nicht angeboten werden (F21, Codex R15).
+const NAV_ONLY_TYPES = ['open_deck', 'plugin_page']
+
+function ActionEditor({ action, options, onChange, replace, onPicked, onDraft, title = '⚡ Aktion', hint = '— was beim Tastendruck passiert', serverOnly = false }) {
   const t = action.type || 'none'
   const proc = (options.processes || []).find((p) => p.key === action.process)
   const [obsScenes, setObsScenes] = useState([])
@@ -3388,12 +3392,15 @@ function ActionEditor({ action, options, onChange, replace, onPicked, onDraft, t
                     replace({ type: 'plugin_page', plugin: kind, instance: inst })
                   } else replace({ type: v })
                 }}>
-          {(options.plugins || []).length > 0 && (
+          {serverOnly && NAV_ONLY_TYPES.includes(t) && (
+            <option value={t === 'plugin_page' ? 'plugin_page:' + (action.plugin || '') : t} disabled>
+              {(ACTION_LABELS[t] || t) + ' — hier ohne Wirkung, bitte ändern oder entfernen'}</option>)}
+          {!serverOnly && (options.plugins || []).length > 0 && (
             <optgroup label="🧩 Plugins — ein Button öffnet die Seite, Einstellungen darunter">
               {(options.plugins || []).map((p) => <option value={'plugin_page:' + p.kind}>{(p.icon || '🧩') + ' ' + p.label}</option>)}
             </optgroup>)}
           <optgroup label="Aktionen">
-            {(options.action_types || []).filter((k) => k !== 'plugin_page').map((k) => <option value={k}>{ACTION_LABELS[k] || k}</option>)}
+            {(options.action_types || []).filter((k) => k !== 'plugin_page' && !(serverOnly && NAV_ONLY_TYPES.includes(k))).map((k) => <option value={k}>{ACTION_LABELS[k] || k}</option>)}
           </optgroup>
         </select>
       </div>
@@ -3424,7 +3431,7 @@ function ActionEditor({ action, options, onChange, replace, onPicked, onDraft, t
                   <button class="btn ghost small danger" title="Schritt entfernen"
                           onClick={() => setSteps(steps.filter((_, j) => j !== i))}>✕</button>
                 </div>
-                <ActionEditor action={step} options={options} onPicked={onPicked}
+                <ActionEditor action={step} options={options} onPicked={onPicked} serverOnly={serverOnly}
                   onChange={(patch) => { const n = steps.slice(); n[i] = { ...step, ...patch }; setSteps(n) }}
                   replace={(full) => { const n = steps.slice(); n[i] = full; setSteps(n) }} />
               </div>
@@ -3491,7 +3498,9 @@ function ActionEditor({ action, options, onChange, replace, onPicked, onDraft, t
           )}
         </>
       )}
-      {t === 'plugin_page' && (() => {
+      {serverOnly && NAV_ONLY_TYPES.includes(t) && (
+        <p class="msg small err">Ein Seitenöffner wirkt nur beim Druck am Tablet. Hier läuft er ohne Wirkung — Typ ändern oder die Aktion entfernen.</p>)}
+      {t === 'plugin_page' && !serverOnly && (() => {
         const p = plugOpts.find((x) => x.kind === action.plugin) || { instances: [] }
         const insts = p.instances || []
         const inst = action.instance || (insts[0] || {}).id || ''

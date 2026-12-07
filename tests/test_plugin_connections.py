@@ -77,6 +77,23 @@ def test_button_level_events_are_stored_as_action_lists(tmp_path):
     assert svc.set_plugin_settings("jukebox", {"events.on_end": "http"})["ok"] is False
 
 
+def test_events_refuse_page_openers_even_nested_and_can_still_be_cleared(tmp_path):
+    """F21 (Codex R15): Ein Seitenoeffner wirkt nur am Tablet (lokaler Tastendruck), nie als Ereignis;
+    der Editor bietet ihn dort nicht an, der Server lehnt ihn ab — auch in einem Multi-Schritt.
+    Ein schon gespeicherter (Hand-Aenderung) laesst sich entfernen."""
+    svc, lib = _svc(tmp_path)
+    page = {"type": "plugin_page", "plugin": "jukebox"}
+    for acts in ([page], [{"type": "open_deck", "deck": "main"}],
+                 [{"type": "multi", "steps": [{"type": "http", "url": "http://x"}, page]}]):
+        out = svc.set_plugin_settings("jukebox", {"events.on_start": acts})
+        assert out["ok"] is False and "Tablet" in out["reason"], acts
+    assert "events" not in lib.cfg
+    lib.cfg["events"] = {"on_start": [page]}                                # alter Stand von Hand
+    assert svc.plugin_settings("jukebox")["values"]["events.on_start"] == [page]
+    out = svc.set_plugin_settings("jukebox", {"events.on_start": []})
+    assert out["ok"] and not (lib.cfg.get("events") or {}).get("on_start")
+
+
 def _jukebox(tmp_path, ran):
     def run(actions, ctx):
         ran.append((ctx["jukebox"]["hook"], ctx["jukebox"]["style"], actions))
