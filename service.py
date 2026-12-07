@@ -97,7 +97,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Optional, Sequence
 
 from .obs import ObsDirect   # direkter obs-websocket-Client (lazy obsws — Import bleibt schlank)
 from .hwinfo import HwinfoReader   # HWiNFO-Sensoren (Shared Memory / Registry, lazy + graceful)
@@ -130,6 +130,8 @@ _REFUSED_BACKOFF_SEC = 10.0
 # Druck-Rueckweg. Ab dieser Dauer wird ein periodischer Takt mit Aufschluesselung geloggt
 # (Druck-Laeufe immer) — die Messung entscheidet, welche Monitor-Art korrigiert wird.
 _RECOMPUTE_LOG_MS = 500.0
+# Startablauf: so lange wartet ``start()`` hoechstens auf den ersten Auswertungslauf (nur Cache-Werte).
+_FIRST_EVAL_WAIT_SEC = 20.0
 
 
 def _http_endpoint(url: str) -> str:
@@ -1790,6 +1792,19 @@ class DeckCoreService:
         # Hosts/Mediatheken haengen ihre ueber register_owner_prefix()/register_library() an.
         self._owner_prefixes: dict[str, str] = dict(_CORE_OWNER_PREFIXES)
         self._owner_ids: dict[str, str] = dict(_CORE_OWNER_IDS)
+        # Erzeugte Tasten leben nur im Speicher (Richard 06.12.2026: „ich brauche nicht 700 buttons"):
+        # Praefix → Erzeuger (Mediathek oder generierte Seite). Hat ein Erzeuger seinen Stand seit dem
+        # Laden einmal abgeleitet (``_derived_prefixes``), schreibt ``_save`` dessen Tasten, Deck-Items
+        # und Abwahlen nicht mehr in die Datei; beim Start leitet ``prepare_generated`` sie neu ab.
+        self._generated_prefixes: dict[str, str] = {}
+        self._derived_prefixes: set[str] = set()
+        self._generated_pages: dict[str, dict] = {}    # key -> {"prefix", "build"} (z. B. Raid-Seite)
+        self._save_deferred = False
+        self._save_pending = False
+        # Startablauf (Codex R4 F01): Ordnerwaechter laufen erst, wenn die erste Auswertung den
+        # Anzeige-Cache gefuellt hat; ``_first_eval`` meldet diesen ersten Lauf an ``start()``.
+        self._watchers_started = False
+        self._first_eval: "asyncio.Event | None" = None
         self._stop = asyncio.Event()
         self._load()
         self._load_integrations()
@@ -2255,9 +2270,15 @@ class DeckCoreService:
         self._poll_cache.pop(bid, None)
         if len(self._buttons) < n0:
             if remember:
-                self._removed.add(bid)   # kein Re-Seed
+                self._remember_removed(bid)   # kein Re-Seed
             return True
         return False
+
+    def _remember_removed(self, bid: str) -> None:
+        """Bewusst geloeschte Taste merken (kein Re-Seed). Erzeugte Tasten merkt der Kern nie:
+        sie kommen aus ihrem Erzeuger, ausblenden regelt dessen Sicht (Neueste/Favoriten)."""
+        if not self._generated_owner(bid):
+            self._removed.add(str(bid))
 
     def _btn_hidden(self, bid) -> bool:
         """True, wenn der Pool-Button als AUSGEBLENDET markiert ist (existiert weiter, ist nur aus
@@ -2313,6 +2334,38 @@ class DeckCoreService:
         p, o = str(prefix or ""), str(owner or "")
         if p and o:
             self._owner_prefixes[p] = o
+
+    def register_generated_prefix(self, prefix: str, owner: str) -> None:
+        """Praefix eines Erzeugers anmelden, dessen Tasten nur im Speicher leben: Besitzer wie
+        ``register_owner_prefix``, dazu nie gespeichert, sobald der Erzeuger einmal abgeleitet hat,
+        und keine gemerkten Abwahlen (alte ``removed``-Eintraege mit dem Praefix fallen weg)."""
+        p, o = str(prefix or ""), str(owner or "")
+        if not (p and o):
+            return
+        self.register_owner_prefix(p, o)
+        self._generated_prefixes[p] = o
+        self._removed = {r for r in self._removed if not str(r).startswith(p)}
+
+    def register_generated_page(self, key: str, prefix: str, build) -> None:
+        """Eine aus Live-Daten erzeugte Seite (``replace_generated_page``) anmelden. ``build()``
+        baut ihren Grundstand (z. B. leere Seite mit Steuerzeile) und laeuft im
+        Bereitschaftsschritt ``prepare_generated`` nach dem Laden."""
+        self.register_generated_prefix(prefix, key)
+        self._generated_pages[str(key)] = {"prefix": str(prefix), "build": build}
+
+    def _generated_owner(self, bid) -> str:
+        """Erzeuger einer nur im Speicher lebenden Taste, sonst ""."""
+        s = str(bid or "")
+        best, own = "", ""
+        for pref, owner in self._generated_prefixes.items():
+            if pref and s.startswith(pref) and len(pref) > len(best):
+                best, own = pref, owner
+        return own
+
+    def _mark_derived(self, prefix: str) -> None:
+        """Erzeuger hat seinen Stand abgeleitet: ab jetzt bleiben seine Tasten aus der Datei."""
+        if str(prefix or "") in self._generated_prefixes:
+            self._derived_prefixes.add(str(prefix))
 
     def _integration_bid(self, iid: str, gk: str, item_id) -> str:
         """Deterministische Pool-Button-id eines generierbaren Elements — für present-Markierung +
@@ -2923,14 +2976,37 @@ class DeckCoreService:
             })
         return self._sanitize_decks(decks, valid_ids)
 
+    def _persisted_state(self) -> dict:
+        """Was in die Datei gehoert: alles ausser den Tasten und Deck-Items abgeleiteter Erzeuger
+        und ausser Abwahlen erzeugter Tasten. Abschnitte (``deck.categories``) bleiben gespeichert,
+        damit die Reihenfolge des Decks nach dem Neustart dieselbe ist. Erzeuger, die seit dem
+        Laden noch nicht abgeleitet haben (z. B. ohne vorbereiteten Katalog), behalten ihren
+        gespeicherten Stand, bis eine Ableitung gelingt."""
+        strip = tuple(p for p in self._derived_prefixes if p)
+        gen = tuple(p for p in self._generated_prefixes if p)
+
+        def kept(bid) -> bool:
+            return not (strip and str(bid or "").startswith(strip))
+
+        decks = []
+        for d in self._decks:
+            if strip and any(not kept(it.get("button")) for it in d.get("items") or []):
+                d = dict(d)
+                d["items"] = [it for it in d["items"] if kept(it.get("button"))]
+            decks.append(d)
+        return {"buttons": [b for b in self._buttons if kept(b.get("id"))],
+                "tick_seconds": round(self._tick, 2),
+                "decks": decks, "pool_categories": self._pool_categories,
+                "removed": sorted(r for r in self._removed if not (gen and str(r).startswith(gen))),
+                "look": self._look, "scene_flow": self._scene_flow}
+
     def _save(self) -> None:
+        if self._save_deferred:
+            self._save_pending = True    # Bereitschaftsschritt: einmal am Ende schreiben
+            return
         try:
             self._runtime.mkdir(parents=True, exist_ok=True)
-            payload = json.dumps({"buttons": self._buttons, "tick_seconds": round(self._tick, 2),
-                                  "decks": self._decks, "pool_categories": self._pool_categories,
-                                  "removed": sorted(self._removed), "look": self._look,
-                                  "scene_flow": self._scene_flow},
-                                 ensure_ascii=False, indent=2)
+            payload = json.dumps(self._persisted_state(), ensure_ascii=False, indent=2)
             self._file.write_text(payload, encoding="utf-8")
             self._snapshot(payload)
         except Exception as e:  # noqa: BLE001
@@ -2955,11 +3031,7 @@ class DeckCoreService:
 
     def export_state(self) -> dict:
         """Vollständige, portable Config (= was _save schreibt). Für Backup/Umzug auf einen anderen Rechner."""
-        return json.loads(json.dumps({
-            "buttons": self._buttons, "tick_seconds": round(self._tick, 2),
-            "decks": self._decks, "pool_categories": self._pool_categories,
-            "removed": sorted(self._removed), "look": self._look,
-            "scene_flow": self._scene_flow}))
+        return json.loads(json.dumps(self._persisted_state()))
 
     def import_state(self, data: dict) -> dict:
         """Config aus einem Backup ZURÜCKSPIELEN (überschreibt Buttons/Decks/Pool-Kategorien/Tick). Sichert vorher den alten Stand."""
@@ -2974,10 +3046,22 @@ class DeckCoreService:
         self._look = _sanitize_look(data.get("look"))
         self._scene_flow = _sanitize_scene_flow(data.get("scene_flow"))
         self._tick = _clamp_tick(data.get("tick_seconds", self._tick), self._tick)
+        # Erzeugte Tasten aus alten Sicherungen gelten nicht: ihr Erzeuger leitet sie neu ab
+        # (gleiche Regel wie beim Start, je Erzeuger, auch ohne vorbereiteten Katalog).
+        gen = tuple(p for p in self._generated_prefixes if p)
+        if gen:
+            self._buttons = [b for b in self._buttons if not str(b.get("id") or "").startswith(gen)]
+            for d in self._decks:
+                if isinstance(d, dict):
+                    d["items"] = [it for it in (d.get("items") or [])
+                                  if not str((it or {}).get("button") or "").startswith(gen)]
+            self._removed = {r for r in self._removed if not r.startswith(gen)}
         with self._library_mutation_lock:
             self._apply_library_aliases()     # umgezogene Tracks: Tasten auf die aktuelle Kennung
             self._save()
         self._load()          # normalisieren: Default-Deck garantieren, Decks sanitizen, Defaults additiv seeden
+        if gen:
+            self.prepare_generated(rescan=True)    # Zurueckspielen = bewusster Abgleich
         return {"ok": True, "buttons": len(self._buttons), "decks": len(self._decks)}
 
     def export_zip(self, icons_dir=None) -> bytes:
@@ -4781,6 +4865,9 @@ class DeckCoreService:
             o = self._button_owner(b.get("id"))
             if o:
                 b["owner"] = o   # eigene vs. generierte Buttons trennen (nur Output, nicht persistiert)
+            g = self._generated_owner(b.get("id"))
+            if g:
+                b["generated"] = g   # nur im Speicher, vom Erzeuger abgeleitet (Editor: keine Palette)
         return {"buttons": buttons, "options": self.options(),
                 "tick_seconds": round(self._tick, 2),
                 "tick_min": _TICK_MIN, "tick_max": _TICK_MAX,
@@ -4883,7 +4970,7 @@ class DeckCoreService:
         self._resolved.pop(bid, None)
         self._poll_cache.pop(bid, None)
         # Merken, damit ein gelöschter Default-Button beim Neustart NICHT re-geseedet wird.
-        self._removed.add(bid)
+        self._remember_removed(bid)
         self._save()
         self._publish()
         self._publish_cfg()
@@ -5302,6 +5389,12 @@ class DeckCoreService:
         Wiederauftauchen zurueckkommen."""
         jb = lib
         group = self.library_category(jb, group or "Jukebox")
+        # Tasten, die fuer die ganze Mediathek gelten (Stop, „Alle Titel laden", Wuerfel „alle"),
+        # brauchen keine Kategorie: sie liegen im Stamm des Decks in der oberen Leiste (Richard
+        # 07.12.2026: „alles was keine Kategorie braeuchte waere auch in keiner"). ``group`` bleibt
+        # Name von Palettenordner und Tasten.
+        ROOT = ""
+        root_ids = {prefix + "stop", prefix + "view_all", prefix + "random_all"}
         # Tasten ableiten ist ein bewusster Abgleich: einmal den Ordner laufen (nimmt auch
         # geaenderte Inhalte bestehender Dateien auf, z. B. ein ersetztes Cover), dann lesen.
         # ``rescan=False`` (Codex R18 F54: Ansichtswechsel per Taste) = nur aus dem vorbereiteten
@@ -5338,6 +5431,20 @@ class DeckCoreService:
         if deck_view != "all" and recent_n <= 0:
             recent_n = int(self.DECK_VIEW_RECENT_DEFAULT)
         shown_ids = self._library_deck_track_ids(jb, tracks, prefix) if deck_view == "newest_by_style" else None
+        if not deck_id:
+            deck_id = str(jb.config().get("deck_id") or "")   # gemerktes Deck der Mediathek
+        if deck_id and self._deck(deck_id) is None and prefix in self._generated_prefixes:
+            deck_id = ""
+        if not deck_id and prefix in self._generated_prefixes:
+            # Ohne Deck keine Tasten (Richard 06.12.2026: Bett liegt auf keinem Deck): erzeugte
+            # Tasten leben nur dort, wo ein Deck sie zeigt.
+            removed = [b["id"] for b in list(self._buttons) if str(b.get("id") or "").startswith(prefix)]
+            for bid in removed:
+                self._pool_remove(bid, remember=False)
+            self._mark_derived(prefix)
+            if removed:
+                self._save(); self._schedule_recompute(); self._publish_cfg()
+            return {"ok": True, "buttons": 0, "removed": len(removed), "reason": "no_deck"}
         if deck_id:
             try:
                 if str(jb.config().get("deck_id") or "") != str(deck_id):
@@ -5349,6 +5456,7 @@ class DeckCoreService:
             removed = [b["id"] for b in list(self._buttons) if str(b.get("id") or "").startswith(prefix)]
             for bid in removed:
                 self._pool_remove(bid, remember=False)
+            self._mark_derived(prefix)
             if removed:
                 self._save(); self._schedule_recompute(); self._publish_cfg()
             return {"ok": False, "reason": "library_empty_or_missing (config.json library_dir der Mediathek)",
@@ -5417,7 +5525,7 @@ class DeckCoreService:
                 "states": [{"when": {"op": "eq", "value": "idle"}, "icon": "⏹", "title": f"{group}\nstill", "color": "off"},
                            {"when": {"op": "any"}, "icon": "⏹", "title": f"{group}\nSTOP", "color": "accent", "blink": False}],
                 "default": {"icon": "⏹", "title": f"{group}\nStop", "color": "off"}})
-        wanted.append((prefix + "stop", group))
+        wanted.append((prefix + "stop", ROOT))
         lib_key, _entry = self._library_entry(prefix=prefix)
         if config_view != "all":
             # Beschriftung aus der Mediathek-Config (``view_all_label`` / ``view_all_active_label``,
@@ -5453,7 +5561,7 @@ class DeckCoreService:
                     "action": {"type": "library_view", "library": lib_key, "prefix": prefix, "mode": "toggle"},
                     "monitor": {"type": "library_view", "library": lib_key, "prefix": prefix}}, old_view)
             pool_by_id[view_id][gen_key] = json.loads(json.dumps(view_gen))
-            wanted.append((view_id, group))
+            wanted.append((view_id, ROOT))
         # Suche (Richard 29.10.2026): ``config.json → search_slots`` N > 0 = Abschnitt mit Suchfeld,
         # Hinweis, „loeschen" und N festen Trefferplaetzen (stabile Kennungen → aufs Elgato ziehbar).
         # Darstellung und Kennung je Platz liefert der Monitor ``library_find`` aus dem Suchstand;
@@ -5491,7 +5599,7 @@ class DeckCoreService:
                     "action": {"type": action_type, "mode": "request", "text": "", "pick": category_pick},
                     "monitor": {"type": monitor_type},
                     "default": {"icon": pick_icon, "title": all_label.replace(" (", "\n("), "color": "off"}})
-            wanted.append((prefix + "random_all", group))
+            wanted.append((prefix + "random_all", ROOT))
         elif prefix + "random_all" in pool_by_id:
             self._pool_remove(prefix + "random_all", remember=False)
         n = 1 + (1 if config_view != "all" else 0)
@@ -5694,7 +5802,7 @@ class DeckCoreService:
             self._pool_remove(bid, remember=False)
         # Deck: Abschnitte + Reihenfolge (fremde Items bleiben vorn, wo sie sind)
         if deck is not None:
-            cats = [group] + extra_cats + [style_cat(s) for s in order]
+            cats = extra_cats + [style_cat(s) for s in order]
             existing_cats = list(deck.get("categories") or [])
             # Bekommt ein Stil ein Icon, ein anderes oder keines mehr, wird sein Abschnitt an Ort
             # und Stelle umbenannt — die Reihenfolge des Decks bleibt, kein leerer Alt-Abschnitt.
@@ -5705,12 +5813,14 @@ class DeckCoreService:
                         for it in deck["items"] if str(it.get("button") or "") in dice_style}
             foreign_cats = {str(it.get("category") or "") for it in deck["items"]
                             if not str(it.get("button") or "").startswith(prefix)}
+            renamed: dict[str, str] = {}
             for s in styles:
                 new_name = style_cat(s)
                 for old_name in dict.fromkeys([prev_cat.get(s) or "", style_label(s)]):
                     if (old_name and old_name != new_name and old_name in existing_cats
                             and new_name not in existing_cats and old_name not in foreign_cats):
                         existing_cats[existing_cats.index(old_name)] = new_name
+                        renamed[old_name] = new_name
                         break
             if jb.config().get("sections_follow_library"):
                 # Opt-in (Richard 06.10.2026, TTS-Box): die Mediathek bestimmt die Reihenfolge
@@ -5726,6 +5836,13 @@ class DeckCoreService:
                 # „im Kern immer nur passende Videos, das neueste zuvorderst").
                 deck["categories"] = [match["label"]] + [c for c in deck["categories"]
                                                          if c != match["label"]]
+            def _ours(it) -> bool:
+                return str(it.get("button") or "").startswith(prefix)
+            # Abschnitt jedes bisherigen Platzes VOR dem Umsetzen merken (die alten Items werden
+            # unten wiederverwendet und bekommen ihren neuen Abschnitt); umbenannte Abschnitte
+            # zaehlen unter neuem Namen.
+            prior = [(it, _ours(it), renamed.get(str(it.get("category") or ""), str(it.get("category") or "")))
+                     for it in deck["items"]]
             old_items = {it["button"]: it for it in deck["items"] if it["button"] in keep}
             jb_items = []
             for bid, cat in wanted:
@@ -5734,25 +5851,65 @@ class DeckCoreService:
                 it["category"] = cat
                 # Placement is local to this deck template. Another deck may place
                 # the very same pool button in its grid, toolbar or another category.
-                placement = "toolbar" if bid in (prefix + "stop", prefix + "view_all") else "category" if bid.startswith(prefix + "random_") else "grid"
+                placement = ("toolbar" if bid in root_ids else "category" if bid.startswith(prefix + "random_")
+                             else "grid")
                 it.setdefault("style", {}).setdefault("placement", placement)
                 if placement != "grid":
                     it["style"].setdefault("label", "off")
                 jb_items.append(it)
-            # Stabil einfuegen (Codex 1c F10): die eigenen Tasten fuellen die PLAETZE, die diese
-            # Mediathek schon belegte, in Zielreihenfolge; fremde Tasten bleiben, wo sie sind.
-            # Teilen sich zwei Mediatheken einen Abschnitt (z. B. „⭐ Favoriten" im Nipples-Ordner),
-            # springen ihre Tasten so bei abwechselnden Abgleichen nicht mehr hin und her. Neue
-            # Tasten kommen hinten dran (Erstabgleich = wie bisher: fremde zuerst, dann eigene).
-            def _ours(it) -> bool:
-                return str(it.get("button") or "").startswith(prefix)
-            merged, queue = [], list(jb_items)
-            for it in deck["items"]:
-                if not _ours(it):
+            # Stabil einfuegen (Codex 1c F10, je Abschnitt seit Codex R4 F09): die eigenen Tasten
+            # fuellen die PLAETZE, die diese Mediathek im SELBEN Abschnitt schon belegte, in
+            # Zielreihenfolge; fremde Tasten bleiben, wo sie sind. Teilen sich zwei Mediatheken
+            # einen Abschnitt (z. B. „⭐ Favoriten" auf dem TTS-Deck), springen ihre Tasten so weder
+            # bei abwechselnden Abgleichen noch bei mehr/weniger Tasten in einem ANDEREN Abschnitt
+            # (z. B. mehr Suchplaetze). Ueberzaehlige Tasten eines Abschnitts kommen direkt hinter
+            # die letzte eigene Taste dieses Abschnitts, ohne eigene dort ans Ende (Erstabgleich =
+            # wie bisher: fremde zuerst, dann eigene).
+            queues: dict[str, list] = {}
+            for it in jb_items:
+                queues.setdefault(str(it.get("category") or ""), []).append(it)
+            # Liegt im Abschnitt noch keine eigene Taste (z. B. letzter TTS-Stern entfernt und wieder
+            # gesetzt), kommt der Block vor die erste Taste einer SPAETER angemeldeten Mediathek —
+            # dieselbe Folge wie nach einem Neustart, wo die Mediatheken in Anmeldereihenfolge
+            # ableiten (Codex R5 F12).
+            my_rank = self._library_rank(prefix)
+            merged, placed = [], set()
+            for it, ours, cat in prior:
+                if not ours:
                     merged.append(it)
-                elif queue:
-                    merged.append(queue.pop(0))
-            deck["items"] = merged + queue
+                elif queues.get(cat):
+                    nxt = queues[cat].pop(0)
+                    merged.append(nxt)
+                    placed.add(id(nxt))
+            for it in jb_items:
+                if id(it) in placed:
+                    continue
+                cat = str(it.get("category") or "")
+                at = next((i for i in range(len(merged) - 1, -1, -1)
+                           if id(merged[i]) in placed and str(merged[i].get("category") or "") == cat), None)
+                if at is not None:
+                    merged.insert(at + 1, it)
+                else:
+                    later = None
+                    if my_rank is not None:
+                        later = next((i for i, m in enumerate(merged)
+                                      if str(m.get("category") or "") == cat and not _ours(m)
+                                      and self._library_rank(str(m.get("button") or "")) is not None
+                                      and self._library_rank(str(m.get("button") or "")) > my_rank), None)
+                    if later is None:
+                        merged.append(it)
+                    else:
+                        merged.insert(later, it)
+                placed.add(id(it))
+            deck["items"] = merged
+            # Die fruehere Schein-Ablage nach Mediathek-Namen (``group``) und jeder Abschnitt, in dem
+            # bisher Stop/„Alle Titel laden" lagen, fallen weg, sobald nichts mehr darin liegt — auch
+            # wenn die Mediathek inzwischen anders heisst (Codex R5 F11: „🎸 Audio-Show" → „🎵 Jukebox").
+            # Von Hand dorthin gezogene Tasten halten den Abschnitt (Richard 07.12.).
+            former_root = {cat for it, ours, cat in prior if ours and str(it.get("button") or "") in root_ids}
+            gone = {c for c in former_root | {group} if c and c not in cats}
+            used_now = {str(it.get("category") or "") for it in deck["items"]}
+            deck["categories"] = [c for c in deck["categories"] if c not in gone or c in used_now]
             if shown_ids is not None:
                 # Kategorien dieser Mediathek ohne Treffer verschwinden vom Deck (Richard
                 # 29.10.2026); fremde Abschnitte und die Sammel-Abschnitte bleiben.
@@ -5761,6 +5918,7 @@ class DeckCoreService:
                              | {style_cat(s) for s in styles} | {style_cat(s) for s in present})
                 deck["categories"] = [c for c in deck["categories"] if c not in mine_cats or c in used]
             self._order_collection_sections(deck)
+        self._mark_derived(prefix)
         self._save(); self._schedule_recompute(); self._publish_cfg()
         return {"ok": True, "buttons": n, "removed": len(removed), "styles": order, "deck": deck_id or None}
 
@@ -5859,13 +6017,25 @@ class DeckCoreService:
         used_by_others = [it.get("category") for it in others if it.get("category")]
         deck["categories"] = wanted_cats + [c for c in deck.get("categories") or []
                                             if c not in wanted_cats and c in used_by_others]
+        self._mark_derived(prefix)
         self._save(); self._schedule_recompute(); self._publish_cfg()
         return {"ok": True, "buttons": len(clean), "removed": len(removed), "deck": deck_id}
+
+    def _library_rank(self, button_id: str) -> Optional[int]:
+        """Anmeldeposition der Mediathek, der ``button_id`` gehoert (laengster passender Praefix),
+        sonst ``None`` — handgebaute Tasten und fremde Erzeuger haben keinen Rang."""
+        best, rank = "", None
+        for i, entry in enumerate(self._libraries.values()):
+            p = str(entry.get("prefix") or "")
+            if p and button_id.startswith(p) and len(p) > len(best):
+                best, rank = p, i
+        return rank
 
     def register_library(self, key: str, get_instance, populate, *, prefix: str = "jb_",
                          meta_prefix: str = "_jukebox", action_type: str = "",
                          monitor_type: str = "", fallback_label: str = "",
-                         fallback_icon: str = "🎵", description: str = "") -> None:
+                         fallback_icon: str = "🎵", description: str = "",
+                         picks: "Optional[Sequence[str]]" = None) -> None:
         """Mediathek beim Ordnerwaechter anmelden. ``get_instance()`` liefert die Instanz
         (``deckcore.jukebox.Jukebox`` oder kompatibel), ``populate(deck_id)`` leitet die
         Tasten ab (typisch ein ``functools.partial`` auf ``populate_library``); ``prefix``/
@@ -5876,20 +6046,29 @@ class DeckCoreService:
         Besitzer-Registry; sie liegen damit in ihrer eigenen Pool-Kategorie statt unter
         „Custom Buttons") und — sobald ``action_type`` gegeben ist — zu einer eigenen
         Integration im Kategorien-Tab (Liste der Titel je Stil, abwaehlbar; Label/Emoji aus der
-        ``config.json`` der Mediathek, ``fallback_*`` nur ohne Config-Werte)."""
+        ``config.json`` der Mediathek, ``fallback_*`` nur ohne Config-Werte).
+
+        ``picks``: Auswahlarten, die der Kategorie-Wuerfel dieser Mediathek kann (Karte bietet
+        genau diese an, Codex R4 F05). Ohne Angabe die der deckcore-Jukebox (``jukebox.PICKS``);
+        ein Host mit eigener Auswahl (z. B. ``rotate``) nennt seine vollstaendige Liste."""
         entry = self._libraries.get(key) or {}
+        if picks:
+            pick_list = tuple(dict.fromkeys(str(p).strip().lower() for p in picks if str(p).strip()))
+        else:
+            from . import jukebox as _jb
+            pick_list = tuple(_jb.PICKS)
         task = entry.get("task")
         self._libraries[key] = {"get": get_instance, "populate": populate, "sig": None, "task": task,
                                 "on_change": self.__dict__.get("_library_hooks", {}).get(key),
                                 "prefix": str(prefix), "meta_prefix": str(meta_prefix),
                                 "action_type": str(action_type or ""), "monitor_type": str(monitor_type or ""),
                                 "fallback_label": str(fallback_label or key), "fallback_icon": str(fallback_icon or "🎵"),
-                                "description": str(description or "")}
-        self.register_owner_prefix(str(prefix), key)
+                                "description": str(description or ""), "picks": pick_list}
+        self.register_generated_prefix(str(prefix), key)
         self._pass_scan_gate(self._libraries[key])
         if action_type:
             self._register_library_integration(key)
-        if self._loop is not None and (task is None or task.done()):
+        if self._watchers_started and self._loop is not None and (task is None or task.done()):
             self._libraries[key]["task"] = asyncio.create_task(self._library_watch_loop(key))
 
     def libraries(self) -> dict[str, dict]:
@@ -6009,6 +6188,100 @@ class DeckCoreService:
         cat = str(cfg.get("deck_category") or "").strip() or (icon + " " + label).strip()
         return {"label": label, "icon": icon, "category": cat, "deck_id": str(cfg.get("deck_id") or "")}
 
+    # ── Mediathek-Karte (Richard 06.12.2026: „eine Mediathek ist EIN Baustein mit Einstellungen") ──
+    # Felder, die der Kern selbst auswertet; jede Mediathek hat sie. ``all_button`` und
+    # ``recent_exclude_styles`` bietet die Karte nur an, wenn die Mediathek sie in ihrer
+    # ``config.json`` traegt (nicht jede Aktion kennt z. B. den Wuerfel „alle", Codex R2 F05).
+    CARD_FIELDS_ALWAYS = ("deck_view", "recent_section", "search_slots", "category_pick")
+    CARD_FIELDS_IF_PRESENT = ("all_button", "recent_exclude_styles")
+    CARD_RECENT_MAX = 60
+
+    def library_card(self, key: str) -> dict:
+        """Karte einer Mediathek: Name, Deck, angebotene Felder mit Werten und Auswahl."""
+        entry = self._libraries.get(str(key or ""))
+        if entry is None:
+            return {"ok": False, "reason": "unknown_library"}
+        lib = entry["get"]()
+        try:
+            cfg = lib.config() or {}
+        except Exception:  # noqa: BLE001
+            cfg = {}
+        fields = list(self.CARD_FIELDS_ALWAYS) + [f for f in self.CARD_FIELDS_IF_PRESENT if f in cfg]
+        try:
+            recent = max(0, int(cfg.get("recent_section") or 0))
+        except (TypeError, ValueError):
+            recent = 0
+        values = {
+            "deck_view": self._library_config_view(lib),
+            "recent_section": recent,
+            "search_slots": self._library_search_slots(lib),
+            "category_pick": str(cfg.get("category_pick") or "newest").strip().lower() or "newest",
+        }
+        if "all_button" in fields:
+            values["all_button"] = bool(cfg.get("all_button"))
+        if "recent_exclude_styles" in fields:
+            values["recent_exclude_styles"] = [str(s) for s in cfg.get("recent_exclude_styles") or []]
+        # Angeboten wird, was die Mediathek bei der Anmeldung als ihre Auswahlarten nennt — stabil,
+        # unabhaengig vom gerade eingestellten Wert (Codex R4 F05: „Reihum" war sonst nach einem
+        # Wechsel nicht mehr waehlbar). Ein unbekannter Altwert bleibt sichtbar, bis er ersetzt ist.
+        picks = list(dict.fromkeys(list(entry.get("picks") or ()) + [values["category_pick"]]))
+        try:
+            styles = lib.styles() or {}
+        except Exception:  # noqa: BLE001
+            styles = {}
+        prefix = str(entry.get("prefix") or "")
+        meta = self._library_meta(key)
+        return {"ok": True, "key": str(key), "label": meta["label"], "icon": meta["icon"],
+                "deck_id": meta["deck_id"], "prefix": prefix, "fields": fields, "values": values,
+                "options": {
+                    "deck_view": [{"id": v, "label": self.DECK_VIEW_LABELS.get(v, v)} for v in self.DECK_VIEWS],
+                    "category_pick": [{"id": p, "label": self.PICK_PRESENTATION.get(p, (p, ""))[0]} for p in picks],
+                    "styles": [{"id": str(sid), "label": str((spec or {}).get("label") or sid)
+                                if isinstance(spec, dict) else str(sid)} for sid, spec in styles.items()],
+                    "recent_max": self.CARD_RECENT_MAX, "search_max": self.SEARCH_SLOTS_MAX},
+                "buttons": sum(1 for b in self._buttons if str(b.get("id") or "").startswith(prefix)) if prefix else 0}
+
+    def set_library_card(self, key: str, values: dict) -> dict:
+        """Felder der Karte in die ``config.json`` der Mediathek schreiben (nur angebotene Felder,
+        geprueft), danach die Tasten dieser Mediathek aus dem vorbereiteten Stand neu ableiten."""
+        card = self.library_card(key)
+        if not card.get("ok"):
+            return card
+        values = values if isinstance(values, dict) else {}
+        unknown = [k for k in values if k not in card["fields"]]
+        if unknown:
+            return {"ok": False, "reason": "unknown_fields:" + ",".join(sorted(unknown))}
+        patch: dict[str, Any] = {}
+        try:
+            for k, v in values.items():
+                if k == "deck_view":
+                    if str(v) not in self.DECK_VIEWS:
+                        raise ValueError(f"deck_view {v!r}")
+                    patch[k] = str(v)
+                elif k == "recent_section":
+                    patch[k] = max(0, min(self.CARD_RECENT_MAX, int(v)))
+                elif k == "search_slots":
+                    patch[k] = max(0, min(self.SEARCH_SLOTS_MAX, int(v)))
+                elif k == "category_pick":
+                    if str(v) not in [o["id"] for o in card["options"]["category_pick"]]:
+                        raise ValueError(f"category_pick {v!r}")
+                    patch[k] = str(v)
+                elif k == "all_button":
+                    patch[k] = bool(v)
+                elif k == "recent_exclude_styles":
+                    known = {o["id"] for o in card["options"]["styles"]}
+                    patch[k] = [str(s) for s in (v or []) if str(s) in known]
+        except (TypeError, ValueError) as e:
+            return {"ok": False, "reason": f"invalid_value: {e}"}
+        if not patch:
+            return card
+        entry = self._libraries[str(key)]
+        entry["get"]().set_config(**patch)
+        res = self._library_populate(entry, card["deck_id"], rescan=False) or {}
+        out = self.library_card(key)
+        out["populate"] = {k: res.get(k) for k in ("ok", "reason", "buttons", "removed") if k in res}
+        return out
+
     def _register_library_integration(self, key: str) -> None:
         """Die Mediathek als Integration im Kategorien-Tab eintragen (idempotent, Label live aus
         der Config) + neu erscheinende Integration einmalig korrekt seeden (dieselbe Regel wie
@@ -6018,8 +6291,8 @@ class DeckCoreService:
         self.register_integration({
             "id": key, "emoji": meta["icon"], "label": meta["label"], "library": True,
             "description": entry.get("description") or (
-                "Mediathek " + meta["label"] + " — der Ordner ist die Wahrheit: je Titel eine Taste, "
-                "je Stil ein Wuerfel, plus Stop. Abwaehlen entfernt die Taste, bis sie wieder angehakt wird."),
+                "Mediathek " + meta["label"] + " — der Ordner ist die Wahrheit: Datei rein = Titel da, "
+                "Datei raus = weg. Die Tasten leitet das Deck selbst ab; hier stellst du nur ein, wie."),
             "actions": [entry["action_type"]] if entry.get("action_type") else [],
             "monitors": [entry["monitor_type"]] if entry.get("monitor_type") else [],
         })
@@ -6072,7 +6345,7 @@ class DeckCoreService:
                 if self._pool_remove(bid, remember=True):
                     removed += 1
                 else:
-                    self._removed.add(bid)   # war schon weg → Abwahl trotzdem merken
+                    self._remember_removed(bid)   # war schon weg → Abwahl trotzdem merken
         before = {b.get("id") for b in self._buttons}
         res = entry["populate"](self._library_meta(key)["deck_id"]) or {}
         after = {b.get("id") for b in self._buttons}
@@ -7888,18 +8161,73 @@ class DeckCoreService:
             self._tls.cache_only = False
 
     # ── Lifecycle ────────────────────────────────────────────────────────
+    def prepare_generated(self, *, rescan: bool = False) -> dict:
+        """Bereitschaftsschritt: alle erzeugten Tasten aus dem vorbereiteten Stand ableiten, bevor
+        der erste Stand ausgeliefert wird. Laeuft nach dem Laden, wenn alle Hosts ihre Mediatheken
+        und Seiten angemeldet haben (``start``, Import). Mediatheken in Anmeldereihenfolge
+        (``rescan=False``: kein Ordnerlauf, unabhaengig vom Scan-Tor) — teilen sich zwei ein Deck,
+        stehen die Tasten der zuerst angemeldeten in geteilten Abschnitten vorn, wie beim
+        Erstabgleich. Danach die angemeldeten Seiten (``register_generated_page``). Gespeichert
+        wird einmal am Ende. Ein Erzeuger ohne vorbereiteten Katalog behaelt seinen gespeicherten
+        Stand; sein Ordnerwaechter holt die Ableitung nach. ``rescan=True`` (Import einer Sicherung =
+        bewusster Abgleich) liest die Ordner dabei frisch ein."""
+        t0 = time.monotonic()
+        out: dict[str, str] = {}
+        self._save_deferred = True
+        try:
+            for key, entry in list(self._libraries.items()):
+                try:
+                    cfg = entry["get"]().config() or {}
+                    res = self._library_populate(entry, str(cfg.get("deck_id") or ""), rescan=rescan) or {}
+                    out[key] = str(res.get("reason") or ("ok" if res.get("ok") else "fehlgeschlagen"))
+                except Exception as e:  # noqa: BLE001 - eine Mediathek haelt die anderen nie auf
+                    out[key] = f"Fehler: {e}"
+                    log.warning("Bereitschaft Mediathek %s: %s", key, e)
+            for key, page in list(self._generated_pages.items()):
+                try:
+                    res = page["build"]() or {}
+                    out[key] = str(res.get("reason") or ("ok" if res.get("ok") else "fehlgeschlagen"))
+                except Exception as e:  # noqa: BLE001
+                    out[key] = f"Fehler: {e}"
+                    log.warning("Bereitschaft Seite %s: %s", key, e)
+        finally:
+            self._save_deferred = False
+            if self._save_pending:
+                self._save_pending = False
+                self._save()
+        log.info("Erzeugte Tasten bereit in %.0f ms (%d Tasten gesamt): %s",
+                 (time.monotonic() - t0) * 1000.0, len(self._buttons), out)
+        self._schedule_recompute()
+        self._publish_cfg()
+        return out
+
     async def start(self) -> None:
         self._stop.clear()
         self._loop = asyncio.get_running_loop()
         self._recompute_wake = asyncio.Event()
-        self._eval_task = asyncio.create_task(self._eval_loop())
-        self._sse_task = asyncio.create_task(self._sse_loop())
-        self._coupling_task = asyncio.create_task(self._coupling_loop())
-        self._audio_task = asyncio.create_task(self._audio_loop())
+        self._first_eval = asyncio.Event()
         if "jukebox" not in self._libraries:
             self.register_library("jukebox", self.jukebox, self.populate_jukebox,
                                   action_type="jukebox", monitor_type="jukebox_state",
                                   fallback_label="Jukebox", fallback_icon="🎵")
+        # Erst die erzeugten Tasten ableiten, dann Auswertung und Auslieferung starten: der erste
+        # Stand, den ein Tablet bekommt, ist vollstaendig (Codex R2 F01).
+        await asyncio.to_thread(self.prepare_generated)
+        self._eval_task = asyncio.create_task(self._eval_loop())
+        self._sse_task = asyncio.create_task(self._sse_loop())
+        self._coupling_task = asyncio.create_task(self._coupling_loop())
+        self._audio_task = asyncio.create_task(self._audio_loop())
+        # Codex R4 F01: ``prepare_generated`` fordert die Auswertung nur an; den Anzeige-Cache
+        # schreibt weiter allein der Eval-Loop. ``start()`` kehrt erst zurueck, wenn sein erster
+        # Lauf (nur Cache-Werte, kein blockierendes IO) fertig ist — der erste Stand, den eine
+        # Seite holt, traegt also schon die Anzeigen. Danach erst die Ordnerwaechter, damit kein
+        # Abgleich in den Bereitschaftsschritt faellt.
+        try:
+            await asyncio.wait_for(self._first_eval.wait(), timeout=_FIRST_EVAL_WAIT_SEC)
+        except asyncio.TimeoutError:
+            log.warning("Erste Auswertung nach %.0f s noch nicht fertig — Start laeuft weiter",
+                        _FIRST_EVAL_WAIT_SEC)
+        self._watchers_started = True
         for key, entry in self._libraries.items():
             if entry.get("task") is None or entry["task"].done():
                 entry["task"] = asyncio.create_task(self._library_watch_loop(key))
@@ -7908,6 +8236,7 @@ class DeckCoreService:
 
     async def stop(self) -> None:
         self._stop.set()
+        self._watchers_started = False
         if self._recompute_wake is not None:
             self._recompute_wake.set()
         try:
@@ -8009,6 +8338,8 @@ class DeckCoreService:
                 self._log_recompute("press" if forced else "tick", stats, publish_ms)
             except Exception as e:  # noqa: BLE001
                 log.debug("eval_loop Fehler: %s", e)
+            if self._first_eval is not None and not self._first_eval.is_set():
+                self._first_eval.set()       # auch nach einem Fehler: der Start wartet nie ewig
             if self._recompute_requested.is_set() or self._stop.is_set():
                 continue
             wake = self._recompute_wake

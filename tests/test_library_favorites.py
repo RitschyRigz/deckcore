@@ -130,7 +130,8 @@ def test_star_marks_the_main_button_and_sections_follow_library(tmp_path):
     other = next(b for b in svc._buttons if b["id"] == "jb_" + next(
         t["id"] for t in lib.library() if "Dritter" in t["title"]))
     assert not other["default"]["title"].startswith("⭐")
-    assert svc._decks[0]["categories"] == ["Jukebox", "🆕 Neueste", "⭐ Favoriten", "metal", "Fremd"]
+    # Kein Schein-Abschnitt „Jukebox" mehr: Stop & Co. liegen im Stamm (Richard 07.12.2026).
+    assert svc._decks[0]["categories"] == ["🆕 Neueste", "⭐ Favoriten", "metal", "Fremd"]
     # Stern weg → Abzeichen weg (Generator-Titel folgt dem Katalog)
     lib.favorite(tid, False)
     svc.populate_library(lib, "main", group="Jukebox")

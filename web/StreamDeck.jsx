@@ -723,7 +723,9 @@ function GlobalLookEditor({ look, onReload }) {
 function GlobalAutoIcons({ buttons, onReload }) {
   const [busy, setBusy] = useState(false)
   const [msg, setMsg] = useState('')
-  const list = buttons || []
+  // Erzeugte Tasten (Mediathek, Raid) tragen das Symbol ihres Erzeugers und überleben keinen Neustart als
+  // Einzeländerung → nie Kandidat.
+  const list = (buttons || []).filter((b) => !b.generated)
   // Eine Taste ist auto-fähig, wenn sie normal rendert + kein Bild trägt + die Engine einen Vorschlag liefert.
   const sugFor = (b) => {
     if (b.render && b.render !== 'value') return ''
@@ -1041,6 +1043,7 @@ function ItemInspector({ deck, item, onReload }) {
 function DeckItemInspector({ deck, item, btn, options, onReload, onClose, onNavigateDeck }) {
   const [folderBusy, setFolderBusy] = useState(false)
   if (!item) return <ItemInspector deck={deck} item={null} onReload={onReload} />
+  if (btn && btn.generated) return <GeneratedInspector btn={btn} onReload={onReload} onClose={onClose} />
   // Schon ein Ordner-Öffnen-Button? Dann nicht nochmal „in Ordner umwandeln" anbieten.
   const isFolderOpener = !!(btn && btn.action && btn.action.type === 'open_deck')
   // Vorhandene Ordner (außer diesem Deck) → „verschieben in"-Auswahl. Funktioniert in BEIDEN Editoren
@@ -1104,6 +1107,27 @@ function DeckItemInspector({ deck, item, btn, options, onReload, onClose, onNavi
   )
 }
 
+// Vom Ordner erzeugte Taste (Richard 07.12.2026): die Mediathek ist die Haupttaste, ihre Tasten folgen
+// dem Schema — Einstellungen je Taste gibt es nicht (sie lebte nur bis zum naechsten Neustart). Statt
+// Platzierung/Funktion zeigt der Inspektor, woher die Taste kommt, und die Karte der Mediathek.
+function GeneratedInspector({ btn, onReload, onClose }) {
+  const owner = String(btn.generated || '')
+  return (
+    <div class="sd-deck-inspect-panel">
+      <div class="sd-inspect-head">
+        <span class="sd-inspect-title">🗂 <b>{btn.label || btn.id}</b> — aus dem Ordner erzeugt</span>
+        <span class="sd-inline"><button class="btn ghost small" onClick={onClose}>✕ schließen</button></span>
+      </div>
+      <p class="muted sd-help" style="margin:6px 0 0">
+        Diese Taste legt <b>{owner}</b> selbst an: sie kommt und geht mit den Dateien und folgt den Einstellungen
+        unten. Position, Aussehen und Inhalt werden dort für alle Tasten dieser Quelle eingestellt, nicht je Taste.
+      </p>
+      <LibraryCard libKey={owner} onReload={onReload}
+                   fallback={<p class="muted sd-help" style="margin:8px 0 0">Diese Seite wird bei jedem Laden neu erzeugt und hat keine eigenen Einstellungen.</p>} />
+    </div>
+  )
+}
+
 const POOL_UNCAT = '__uncat__'   // interner Key für „Ohne Kategorie" (kann nie ein echter Kategoriename sein)
 const CUSTOM_CAT = 'Custom Buttons'   // EINE feste Sammel-Kategorie für eigene (owner-lose) Buttons.
 // Eigene Pool-Kategorien gibt es bewusst NICHT mehr (2026-06-21): generierte Buttons ordnet das
@@ -1162,7 +1186,8 @@ function FreeDeckGrid({ deck, pool, poolCategories, resolved, onReload, onExit, 
   const cell = layout.button_size || 116
   const items = deck.items || []
   const inDeck = new Set(items.map((it) => it.button))
-  const palette = pool.filter((b) => !inDeck.has(b.id) && !b.hidden)
+  // Erzeugte Tasten (Mediathek, Raid) kommen von ihrem Erzeuger, nicht aus der Palette.
+  const palette = pool.filter((b) => !inDeck.has(b.id) && !b.hidden && !b.generated)
   const byId = {}; for (const b of pool) byId[b.id] = b   // Button-Def per id (render/opts für die Live-Vorschau)
   const itemURL = `/api/streamdeck/deck/${deck.id}/item`
   const [sel, setSel] = useState('')
@@ -1180,8 +1205,9 @@ function FreeDeckGrid({ deck, pool, poolCategories, resolved, onReload, onExit, 
     const flush = () => {
       const g = gridRef.current
       if (!g) return
-      const positions = (g.engine.nodes || []).map((n) => ({
-        button: n.el && n.el.getAttribute('gs-id'), x: n.x, y: n.y, w: n.w, h: n.h,
+      // Erzeugte Kacheln folgen dem Schema ihres Erzeugers → ihre Position wird nicht gespeichert.
+      const positions = (g.engine.nodes || []).filter((n) => n.el && n.el.getAttribute('data-gen') !== '1').map((n) => ({
+        button: n.el.getAttribute('gs-id'), x: n.x, y: n.y, w: n.w, h: n.h,
       })).filter((p) => p.button)
       if (positions.length) postJSON(`/api/streamdeck/deck/${deck.id}/positions`, { positions }).catch(() => {})
     }
@@ -1231,6 +1257,10 @@ function FreeDeckGrid({ deck, pool, poolCategories, resolved, onReload, onExit, 
             const attrs = { 'gs-id': it.button, 'gs-w': w, 'gs-h': h, 'gs-max-w': cols }
             if (Number.isInteger(it.x)) attrs['gs-x'] = it.x
             if (Number.isInteger(it.y)) attrs['gs-y'] = it.y
+            // Erzeugte Tasten (Mediathek, Raid): nicht verschieben, nicht vergrößern, nicht vom Deck nehmen —
+            // Einstellungen kommen über die Mediathek-Karte (✏️), die Tasten folgen ihrem Schema.
+            const gen = !!(byId[it.button] || {}).generated
+            if (gen) Object.assign(attrs, { 'gs-no-move': 'true', 'gs-no-resize': 'true', 'gs-locked': 'true', 'data-gen': '1' })
             return (
               <div class="grid-stack-item" key={it.button} {...attrs}>
                 <div class={'grid-stack-item-content' + (sel === it.button ? ' sel' : '')}
@@ -1240,8 +1270,8 @@ function FreeDeckGrid({ deck, pool, poolCategories, resolved, onReload, onExit, 
                   <span class="sd-tile-acts">
                     <button class="sd-tile-act" title="Einstellungen öffnen"
                             onClick={(e) => { e.stopPropagation(); setSel(it.button) }}>✏️</button>
-                    <button class="sd-tile-act" title="vom Deck nehmen"
-                            onClick={(e) => { e.stopPropagation(); removeItem(it.button) }}>✕</button>
+                    {!gen && <button class="sd-tile-act" title="vom Deck nehmen"
+                            onClick={(e) => { e.stopPropagation(); removeItem(it.button) }}>✕</button>}
                   </span>
                 </div>
               </div>
@@ -1316,7 +1346,8 @@ function DeckGrid({ deck, pool, poolCategories, resolved, onReload, dfAvailable,
   const itemsById = {}; for (const it of deck.items || []) itemsById[it.button] = it
   const btnById = {}; for (const b of pool) btnById[b.id] = b   // Button-Def per id (render/opts für die Live-Vorschau)
   const inDeck = new Set((deck.items || []).map((it) => it.button))
-  const palette = pool.filter((b) => !inDeck.has(b.id) && !b.hidden)
+  // Erzeugte Tasten (Mediathek, Raid) kommen von ihrem Erzeuger, nicht aus der Palette.
+  const palette = pool.filter((b) => !inDeck.has(b.id) && !b.hidden && !b.generated)
   const groups = groupDeckItems(deck.items || [], cats, true)   // hidden mit anzeigen (grau)
 
   const reorderURL = `/api/streamdeck/deck/${deck.id}/reorder`
@@ -1454,10 +1485,14 @@ function DeckGrid({ deck, pool, poolCategories, resolved, onReload, dfAvailable,
                       const spanned = sw > 1 || sh > 1
                       const tb = btnById[it.button]
                       const isFolder = !!(tb && tb.action && tb.action.type === 'open_deck')   // Ordner-Öffnen-Button
+                      // Vom Ordner erzeugte Taste (Mediathek/Seite): folgt dem Schema ihres Erzeugers und
+                      // lebt nur im Speicher — hier nicht ziehen, aus-/einblenden, entfernen oder vergroessern
+                      // (wuerde beim naechsten Neustart still zurueckgesetzt, Richard 07.12.2026).
+                      const gen = !!(tb && tb.generated)
                       return (
                         <div key={it.button} class={'sd-wys-key-wrap' + (sel === it.button ? ' sel' : '') + (it.hidden ? ' is-hidden' : '') + (spanned ? ' spanned' : '') + (folderHot === it.button ? ' folder-drop' : '')}
                              style={spanned ? `grid-column:span ${sw};grid-row:span ${sh}` : ''}
-                             draggable onDragStart={(e) => { e.stopPropagation(); drag.current = { id: it.button, from: 'grid' } }}
+                             draggable={!gen} onDragStart={(e) => { e.stopPropagation(); if (gen) { e.preventDefault(); return } drag.current = { id: it.button, from: 'grid' } }}
                              onDragOver={(e) => { e.preventDefault(); e.stopPropagation()
                                if (isFolder && drag.current && drag.current.id !== it.button) setFolderHot(it.button)
                                else if (folderHot) setFolderHot('') }}
@@ -1467,13 +1502,13 @@ function DeckGrid({ deck, pool, poolCategories, resolved, onReload, dfAvailable,
                              title={isFolder ? 'Ordner — Buttons hierauf ziehen = in den Ordner verschieben' : it.button}>
                           <LiveKey v={resolved[it.button]} eff={eff} base="sd-prev-key" uid={it.button}
                                    render={(btnById[it.button] || {}).render} opts={(btnById[it.button] || {}).opts} />
-                          <span class="sd-tile-acts">
+                          {!gen && <span class="sd-tile-acts">
                             <button class="sd-tile-act" title={it.hidden ? 'einblenden' : 'ausblenden'}
                                     onClick={(e) => { e.stopPropagation(); toggleHide(it) }}>{it.hidden ? '🚫' : '👁'}</button>
                             <button class="sd-tile-act" title="vom Deck nehmen"
                                     onClick={(e) => { e.stopPropagation(); removeItem(it.button) }}>✕</button>
-                          </span>
-                          {sel === it.button && (
+                          </span>}
+                          {sel === it.button && !gen && (
                             <div class="sd-tile-size" onClick={(e) => e.stopPropagation()}
                                  title="Kachelgröße — Spalten × Reihen (nur Touch-Panel; echtes Stream Deck bleibt 1×1)">
                               <select value={sw} onChange={(e) => patchItem(it.button, { w: +e.currentTarget.value, h: sh }).then(() => onReload && onReload())}>
@@ -2244,6 +2279,74 @@ function FamilyPaletteEditor({ mode }) {
   )
 }
 
+// Mediathek-Karte (Richard 06.12.2026: „eine Mediathek ist EIN Baustein mit Einstellungen"): Datei rein =
+// Titel da, Datei raus = weg. Keine Titel-Liste zum Anhaken mehr — die Tasten leitet das Deck aus dem Ordner
+// ab, die Karte stellt nur ein, WIE (Sicht, Neueste, Suche, Würfel). Angeboten wird nur, was der Kern meldet.
+const CARD_FIELD_LABELS = {
+  deck_view: 'Deck-Sicht', recent_section: '„Neueste": Anzahl Titel', search_slots: 'Suche: Trefferplätze (0 = aus)',
+  category_pick: 'Würfel je Kategorie', all_button: 'Würfel „alle Titel"', recent_exclude_styles: 'Nicht unter „Neueste"',
+}
+function LibraryCard({ libKey, onReload, fallback }) {
+  const url = '/api/streamdeck/library/' + encodeURIComponent(libKey) + '/config'
+  const [card, setCard] = useState(null)
+  const [draft, setDraft] = useState({})
+  const [busy, setBusy] = useState(false)
+  const [msg, setMsg] = useState(null)
+  useEffect(() => {
+    setCard(null); setMsg(null)
+    getJSON(url).then((c) => { setCard(c); setDraft(c.values || {}) })
+      .catch((e) => setCard({ ok: false, reason: String(e.message || e) }))
+  }, [libKey])
+  if (!card) return <p class="muted" style="margin-top:10px">Lade Mediathek…</p>
+  if (!card.ok) return fallback || <p class="sd-int-status off" style="margin-top:10px">🔴 {card.reason}</p>
+  const o = card.options || {}
+  const vals = card.values || {}
+  const has = (f) => (card.fields || []).includes(f)
+  const set = (k, v) => setDraft((d) => ({ ...d, [k]: v }))
+  const changed = {}
+  Object.keys(draft).forEach((k) => { if (JSON.stringify(draft[k]) !== JSON.stringify(vals[k])) changed[k] = draft[k] })
+  const dirty = Object.keys(changed).length > 0
+  const save = () => {
+    setBusy(true); setMsg(null)
+    postJSON(url, changed)
+      .then((c) => { setCard(c); setDraft(c.values || {}); setMsg({ ok: true, t: `✓ gespeichert · ${c.buttons} Tasten auf dem Deck` }); onReload && onReload() })
+      .catch((e) => setMsg({ ok: false, t: String(e.message || e) })).then(() => setBusy(false))
+  }
+  const row = (f, control) => has(f) && (
+    <div class="sd-int-gen" style="margin-top:8px">
+      <span class="muted" style="font-size:12px;min-width:190px">{CARD_FIELD_LABELS[f] || f}:</span>
+      {control}
+    </div>
+  )
+  const excl = draft.recent_exclude_styles || []
+  return (
+    <div class="sd-int-grp" style="margin-top:12px">
+      <div class="sd-int-grp-h">
+        <span>🗂 Mediathek <span class="muted">— Deck „{card.deck_id || '—'}" · {card.buttons} Tasten, aus dem Ordner abgeleitet</span></span>
+      </div>
+      {!card.deck_id && <p class="hint" style="margin:6px 0 0">Diese Mediathek liegt auf keinem Deck und erzeugt deshalb keine Tasten.</p>}
+      {row('deck_view', <select class="sd-pool-cat" value={draft.deck_view} onChange={(e) => set('deck_view', e.currentTarget.value)}>
+        {(o.deck_view || []).map((x) => <option value={x.id}>{x.label}</option>)}</select>)}
+      {row('recent_section', <input class="sd-int-num" type="number" min="0" max={o.recent_max || 60} value={draft.recent_section}
+        onInput={(e) => set('recent_section', Number(e.currentTarget.value) || 0)} />)}
+      {row('search_slots', <input class="sd-int-num" type="number" min="0" max={o.search_max || 48} value={draft.search_slots}
+        onInput={(e) => set('search_slots', Number(e.currentTarget.value) || 0)} />)}
+      {row('category_pick', <select class="sd-pool-cat" value={draft.category_pick} onChange={(e) => set('category_pick', e.currentTarget.value)}>
+        {(o.category_pick || []).map((x) => <option value={x.id}>{x.label}</option>)}</select>)}
+      {row('all_button', <input type="checkbox" checked={!!draft.all_button} onChange={(e) => set('all_button', e.currentTarget.checked)} />)}
+      {row('recent_exclude_styles', <span class="sd-int-cols" style="flex:1">{(o.styles || []).map((st) => (
+        <label key={st.id} class="sd-int-chk"><input type="checkbox" checked={excl.includes(st.id)}
+          onChange={() => set('recent_exclude_styles', excl.includes(st.id) ? excl.filter((x) => x !== st.id) : [...excl, st.id])} /> {st.label}</label>
+      ))}</span>)}
+      <div class="sd-int-gen" style="margin-top:12px;border-top:0.5px solid var(--line);padding-top:10px">
+        <button class="btn small" disabled={busy || !dirty} onClick={save}>{busy ? '… speichere' : '💾 Speichern'}</button>
+        <span class="muted" style="font-size:12px">Titel kommen und gehen mit den Dateien im Ordner; Favoriten per Langdruck am Deck.</span>
+        {msg && <span class={'msg small ' + (msg.ok ? 'ok' : 'err')}>{msg.t}</span>}
+      </div>
+    </div>
+  )
+}
+
 function IntegrationPanel({ it, status, busy, onToggle, onReload, ownedTypes, buttons, poolCategories, resolved, options }) {
   const [el, setEl] = useState(null)
   const [checked, setChecked] = useState({})   // {groupKey: {id:bool}}
@@ -2260,7 +2363,7 @@ function IntegrationPanel({ it, status, busy, onToggle, onReload, ownedTypes, bu
   const ownsButtons = !it.base && ownActs.length > 0
   useEffect(() => {
     setEl(null); setMsg(null); setObsOpen(false)
-    if (it.custom || it.id === 'hotkey' || !it.enabled) return   // hotkey: kein Generator, eigenes Panel
+    if (it.custom || it.library || it.id === 'hotkey' || !it.enabled) return   // hotkey: eigenes Panel; Mediathek: Karte
     getJSON('/api/integrations/' + it.id + '/elements').then((d) => {
       setEl(d)
       const c = {}; (d.groups || []).forEach((g) => { c[g.key] = {}; g.items.forEach((x) => { c[g.key][x.id] = ('present' in x) ? !!x.present : ('recommend' in x ? !!x.recommend : true) }) })
@@ -2322,6 +2425,7 @@ function IntegrationPanel({ it, status, busy, onToggle, onReload, ownedTypes, bu
       {!it.enabled && it.id !== 'hotkey' && <p class="hint" style="margin:10px 0 0">Kategorie ist aus — aktiviere sie (Knopf oben rechts), um Buttons zu generieren.</p>}
       {it.id === 'audio' && <AudioMixerControl onReload={onReload} />}
       {it.id === 'weather' && <WeatherControl onReload={onReload} />}
+      {it.library && it.enabled && <LibraryCard libKey={it.id} onReload={onReload} />}
       {it.id === 'hotkey' && <div class="sd-int-grp-h" style="margin-top:10px">🛡 Interception-Treiber</div>}
       {it.id === 'hotkey' && <InterceptionPanel />}
       {it.id === 'hotkey' && <div class="sd-int-grp-h" style="margin-top:12px">🎮 Arduino-HID-Chip</div>}
@@ -2339,7 +2443,7 @@ function IntegrationPanel({ it, status, busy, onToggle, onReload, ownedTypes, bu
                     emptyHint={'— noch keine — „➕ Neuer Button" —'} />
         </div>
       )}
-      {it.enabled && it.id !== 'hotkey' && el === null && <p class="muted" style="margin-top:10px">Lese verfügbare Elemente…</p>}
+      {it.enabled && !it.library && it.id !== 'hotkey' && el === null && <p class="muted" style="margin-top:10px">Lese verfügbare Elemente…</p>}
       {it.enabled && el && !el.available && <p class="sd-int-status off" style="margin-top:10px">🔴 {el.reason}</p>}
       {it.enabled && el && el.available && el.note && <p class="hint" style="margin:10px 0 0">{el.note}</p>}
       {it.enabled && el && el.available && it.id !== 'weather' && (
@@ -2479,7 +2583,7 @@ export function StreamDeck() {
 
       <div class="sd-tabbar">
         <button class={'sd-tab' + (view === 'decks' ? ' active' : '')} onClick={() => setView('decks')}>🎛 Decks &amp; Layout</button>
-        <button class={'sd-tab' + (view === 'buttons' ? ' active' : '')} onClick={() => setView('buttons')}>🔌 Buttons &amp; Kategorien ({(data.buttons || []).length})</button>
+        <button class={'sd-tab' + (view === 'buttons' ? ' active' : '')} onClick={() => setView('buttons')}>🔌 Buttons &amp; Kategorien ({(data.buttons || []).filter((b) => !b.generated).length})</button>
         <button class={'sd-tab' + (view === 'backup' ? ' active' : '')} onClick={() => setView('backup')}>💾 Backup</button>
       </div>
 

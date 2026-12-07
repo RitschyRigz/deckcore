@@ -63,6 +63,27 @@ The Elgato plugin continues to consume resolved visuals and press stable button 
 it does not mirror web folder navigation. A state's omitted `image` inherits the
 button's `default.image`; an explicit empty image suppresses it.
 
+## Media libraries: one building block, keys live in memory
+
+A media library (`register_library`) is one building block with settings; its folder is the
+truth. The keys it derives (one per title, a die per style, stop, search slots) and the keys of
+a generated page (`register_generated_page`, e.g. a live candidate list) live **in memory only**:
+after loading, `prepare_generated()` derives them before the first state is served, and
+`streamdeck_buttons.json` keeps only the deck shell (sections) plus hand-made keys. Registry
+entries carry `generated: <owner>`; the editor leaves them out of the palette and shows a
+library card instead (`GET/POST /api/streamdeck/library/{key}/config`). A library without a
+deck creates no keys. Button IDs stay stable, so the Elgato plugin is unaffected.
+
+Library-wide keys (stop, "load all titles", the optional "all" die) need no category: they sit at
+the deck root (`category: ""`) in the top bar; categories are the library's styles plus its
+collection sections. A section that only held those keys disappears once empty, also after the library was
+renamed. In a shared section, a library whose keys return takes its registration-order place. In the editor a generated key is not edited one by one — its inspector
+shows the library card, because per-key settings would not survive a restart (the free layout locks generated
+tiles and does not save their positions; bulk auto-icons skip them). A library names
+the picks its category die supports via `register_library(..., picks=...)` (default:
+`deckcore.jukebox.PICKS`), and the card offers exactly those. `start()` returns once the first
+evaluation has filled the visual cache; folder watchers start after that.
+
 ## Status
 
 v0.1.0 — early but functional.

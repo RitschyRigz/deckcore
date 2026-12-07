@@ -451,7 +451,9 @@ def test_search_section_has_stable_slots_and_finds_in_the_catalog_without_walkin
     assert {"jb_find_input", "jb_find_hint", "jb_find_clear", "jb_find_slot_1", "jb_find_slot_2",
             "jb_find_slot_3"} <= ids and "jb_find_slot_4" not in ids, sorted(ids)
     deck = svc._deck("main")
-    assert deck["categories"][1] == "🔍 Suche", deck["categories"]   # nach dem Stop-Abschnitt
+    # Stop liegt im Stamm (Richard 07.12.2026), die Suche ist der erste Abschnitt.
+    assert deck["categories"][0] == "🔍 Suche", deck["categories"]
+    assert next(it for it in deck["items"] if it["button"] == "jb_stop")["category"] == ""
     assert next(it for it in deck["items"] if it["button"] == "jb_find_input")["w"] == 2
     # Leere Suche: Hinweis sagt es, Plaetze sind leer, ein Druck auf einen leeren Platz tut nichts.
     assert svc._resolve(next(b for b in svc._buttons if b["id"] == "jb_find_hint"), _mon(svc, "jb_find_hint"))["title"].startswith("Suche leer")
