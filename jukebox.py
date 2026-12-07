@@ -1499,6 +1499,13 @@ class Jukebox:
         except Exception as e:  # noqa: BLE001
             self._finish(self.status(), reason="error", detail=f"mpv-Start: {e}")
             return {"ok": False, "reason": f"mpv-Start fehlgeschlagen: {e}", "request_id": rid}
+        if self.held_duck_level is not None:
+            # Codex R9 F18: Hat sich der Halter zwischen Lesen und Prozessstart geaendert (Alert
+            # genau beim Titelwechsel vorbei oder neu), lief seine Rampe ins Leere — den jetzt
+            # wirksamen Pegel auf den laufenden Player nachziehen.
+            now = self._held_level()
+            if now != held:
+                self.duck(now)
         self._fire(style, "on_start", rid, t)
         max_s = float(t.get("max_seconds") or 0)
         if max_s > 0:

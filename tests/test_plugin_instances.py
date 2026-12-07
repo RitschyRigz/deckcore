@@ -401,17 +401,45 @@ def test_f17_a_discarded_draft_is_removed_and_does_not_survive_a_restart(tmp_pat
     assert [i["id"] for i in svc2.plugins()[0]["instances"]] == ["jukebox", kept]
 
 
-def test_f17_unreadable_button_file_skips_the_restart_reconcile(tmp_path):
+def test_f15_a_one_time_unreadable_button_file_costs_neither_buttons_nor_instances(tmp_path):
+    """Codex R9 F15: einmaliger Lesefehler, zwei Starts — Oeffner und Instanz bleiben."""
     rt = tmp_path / "rt"
     a, b = _music(tmp_path / "a", b"A"), _music(tmp_path / "b", b"B")
     svc = _boot(rt, a)
     key = svc.create_plugin_instance("jukebox", library_dir=str(b))["key"]
     svc.upsert_button(_opener("open_bett", key))
-    (rt / "streamdeck_buttons.json").write_text("{kaputt", encoding="utf-8")
+    bf = rt / "streamdeck_buttons.json"
+    good = bf.read_text(encoding="utf-8")
+    bf.write_text("{kaputt", encoding="utf-8")                     # erster Start: Lesefehler
     svc2 = _boot(rt, a)
-    assert key in svc2._libraries                                  # nichts verworfen
+    assert key in svc2._libraries                                  # Abgleich aus, nichts verworfen
+    svc2.upsert_button({"id": "x", "label": "x", "action": {"type": "none"}, "monitor": {"type": "none"},
+                        "states": [], "default": {}})
+    assert bf.read_text(encoding="utf-8") == "{kaputt"              # nie mit dem Ersatzstand ueberschrieben
+    backups = list((rt / "streamdeck_backups").glob("unreadable_*.json"))
+    assert backups and backups[0].read_text(encoding="utf-8") == "{kaputt"
     ids = [r["id"] for r in json.loads((rt / "plugin_instances.json").read_text(encoding="utf-8"))["instances"]]
     assert ids == [key]
+    bf.write_text(good, encoding="utf-8")                          # Lesefehler war einmalig
+    svc3 = _boot(rt, a)                                            # zweiter Start: alles da
+    assert any(x["id"] == "open_bett" for x in svc3._buttons)
+    assert key in svc3._libraries and svc3._plugin_instances[key]["bound"] is True
+    ids = [r["id"] for r in json.loads((rt / "plugin_instances.json").read_text(encoding="utf-8"))["instances"]]
+    assert ids == [key]
+
+
+def test_f15_restoring_a_backup_may_replace_an_unreadable_button_file(tmp_path):
+    rt = tmp_path / "rt"
+    a = _music(tmp_path / "a", b"A")
+    svc = _boot(rt, a)
+    svc.upsert_button({"id": "keep_me", "label": "k", "action": {"type": "none"}, "monitor": {"type": "none"},
+                       "states": [], "default": {}})
+    backup = svc.export_state()
+    (rt / "streamdeck_buttons.json").write_text("{kaputt", encoding="utf-8")
+    svc2 = _boot(rt, a)
+    assert svc2.import_state(backup)["ok"]                         # bewusstes Zurueckspielen schreibt
+    saved = json.loads((rt / "streamdeck_buttons.json").read_text(encoding="utf-8"))
+    assert any(x["id"] == "keep_me" for x in saved["buttons"])
 
 
 def test_f18_a_track_started_under_a_holder_begins_ducked_and_returns_on_release(tmp_path):
@@ -453,4 +481,33 @@ def test_f18_a_track_started_under_a_holder_begins_ducked_and_returns_on_release
     assert lib.status()["ducked"] is False
     # Ohne Halter startet ein Titel normal
     assert lib.play(ids["A"])["ok"] and [v for v in vols if v[0] == "start"][-1] == ("start", 80)
+    lib.stop()
+
+
+def test_f18_a_holder_released_right_at_the_player_start_is_caught_up(tmp_path):
+    """Codex R9 F18: Alert endet zwischen dem Lesen des Halters und dem Prozessstart."""
+    rt = tmp_path / "rt"
+    vols = []
+
+    class _VolPlayer(_Player):
+        def start(self, file, audio_device="", volume=None):
+            vols.append(("start", volume))
+            super().start(file, audio_device, volume)
+
+        def set_volume(self, v):
+            vols.append(("set", v))
+            return True
+
+    music = tmp_path / "m" / "same"
+    music.mkdir(parents=True)
+    (music / "B.wav").write_bytes(b"RIFF")
+    lib = _jb.Jukebox(rt, mpv_resolver=lambda p: "", run_actions=lambda a, c: {}, publish=None,
+                      subdir="jukebox_test", player_factory=_VolPlayer)
+    lib.set_config(library_dir=str(tmp_path / "m"), volume=80)
+    reads = iter([0.25])                                            # erstes Lesen: Halter da, danach frei
+    lib.held_duck_level = lambda: next(reads, None)
+    assert lib.play(lib.library()[0]["id"])["ok"]
+    assert vols[0] == ("start", 20.0)
+    assert _settle(lambda: vols[-1] == ("set", 80.0))               # auf den Grundpegel nachgezogen
+    assert lib.status()["ducked"] is False and lib.status()["duck_level"] is None
     lib.stop()

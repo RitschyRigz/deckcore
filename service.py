@@ -93,6 +93,7 @@ import json
 import logging
 import re
 import secrets
+import shutil
 import threading
 import time
 import urllib.error
@@ -2909,11 +2910,15 @@ class DeckCoreService:
                 else:
                     data = raw
             except Exception as e:  # noqa: BLE001
-                log.warning("streamdeck_buttons.json unlesbar: %s", e)
+                log.error("streamdeck_buttons.json unlesbar — Datei bleibt unberuehrt, Sicherung daneben: %s", e)
                 data = []
-                # Ohne lesbare Buttons laesst sich nicht sagen, welche Plugin-Instanz noch einen
-                # Oeffner hat: der Wiederanlauf-Abgleich bleibt dann aus (F15, Codex R8).
+                # Codex R9 F15: Die Datei ist die einzige Wahrheit ueber alle Buttons. Ein einmaliger
+                # Lesefehler darf sie nicht durch den leeren Ersatzstand ersetzen (vorher: Migration +
+                # _save -> Deck weg, beim naechsten Start auch die Plugin-Instanzen). Bis zum naechsten
+                # erfolgreichen Lesen wird nicht geschrieben (Ausnahme: bewusstes Zurueckspielen einer
+                # Sicherung), und der Wiederanlauf-Abgleich der Plugin-Instanzen bleibt aus.
                 self._buttons_unreadable = True
+                self._keep_unreadable_copy()
         # Additives Seeding + Schema-Migration der Default-Buttons (Funktions-Pool). Fehlende
         # ergänzen; bestehende NUR bei höherem "_v" ersetzen (Schema-Upgrade). Buttons ohne
         # "_v" bleiben unangetastet → User-Anpassungen an eigenen Buttons gehen nicht verloren.
@@ -3054,7 +3059,23 @@ class DeckCoreService:
                 "look": self._look, "scene_flow": self._scene_flow,
                 "plugin_pages": dict(sorted(self._plugin_page_ids.items()))}
 
+    def _keep_unreadable_copy(self) -> None:
+        """Unlesbare Button-Datei zusaetzlich sichern (eigener Name, faellt nie aus der Snapshot-Rotation)."""
+        try:
+            bdir = self._runtime / "streamdeck_backups"
+            bdir.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(self._file, bdir / ("unreadable_" + time.strftime("%Y%m%d_%H%M%S") + ".json"))
+        except Exception as e:  # noqa: BLE001
+            log.error("Sicherung der unlesbaren streamdeck_buttons.json fehlgeschlagen: %s", e)
+
     def _save(self) -> None:
+        if getattr(self, "_buttons_unreadable", False):
+            # F15 (Codex R9): nie den leeren Ersatzstand ueber die unlesbare Datei schreiben.
+            if not getattr(self, "_unreadable_save_logged", False):
+                self._unreadable_save_logged = True
+                log.error("streamdeck_buttons.json war beim Laden unlesbar — Aenderungen werden bis zum "
+                          "naechsten Start bzw. bis zum Zurueckspielen einer Sicherung nicht gespeichert")
+            return
         if self._save_deferred:
             self._save_pending = True    # Bereitschaftsschritt: einmal am Ende schreiben
             return
@@ -3111,6 +3132,7 @@ class DeckCoreService:
                     d["items"] = [it for it in (d.get("items") or [])
                                   if not str((it or {}).get("button") or "").startswith(gen)]
             self._removed = {r for r in self._removed if not r.startswith(gen)}
+        self._buttons_unreadable = False      # bewusstes Zurueckspielen darf die Datei ersetzen (F15)
         with self._library_mutation_lock:
             self._apply_library_aliases()     # umgezogene Tracks: Tasten auf die aktuelle Kennung
             self._save()
@@ -6488,7 +6510,9 @@ class DeckCoreService:
             if refs and not rec.get("bound"):
                 rec["bound"] = True          # Wahrheit = gespeicherter Oeffner (Button-Datei)
                 newly.append(key)
-            elif not refs and rec.get("bound") and key in self._libraries:
+            elif not refs and rec.get("bound") and key in self._libraries                     and not getattr(self, "_buttons_unreadable", False):
+                # Bei unlesbarer Button-Datei (Ersatzstand im Speicher) fehlt der Oeffner nur scheinbar:
+                # dann endet nichts (Codex R9 F15).
                 reaped.append(key)
         if newly or getattr(self, "_plugin_instances_dirty", False):
             # F15 (Codex R8): Ergebnis auswerten. Scheitert es, meldet die Button-Aenderung den

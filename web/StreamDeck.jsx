@@ -1576,6 +1576,9 @@ function PoolList({ buttons, resolved, options, onReload, title, hint, seedActio
   // ohne eigene Integration); eine Integration kann SIE über ``title``/``seedAction`` als ihre eigene
   // Buttons-Liste rendern (z.B. „⌨ Makro / Hotkey"). Generische Naht — kein typ-spezifischer Sonderfall.
   const [adding, setAdding] = useState(false)
+  // F15 (Codex R9): Warnung „Instanz-Datei nicht geschrieben" hier anzeigen — Editor (neu) und Karte
+  // (geloescht) verschwinden nach der Aktion, die Liste bleibt.
+  const [warn, setWarn] = useState('')
   const catName = title || catLabel(CUSTOM_CAT)
   const seed = () => { const b = blankButton(); if (seedAction) b.action = { ...b.action, ...seedAction }; return b }
   return (
@@ -1586,8 +1589,10 @@ function PoolList({ buttons, resolved, options, onReload, title, hint, seedActio
       <div class="conn-toolbar" style="margin-top:-8px">
         <span class="muted">{hint || <>{buttons.length} eigene Buttons. Zum Bearbeiten aufklappen, Platzierung aufs Deck per Drag&amp;Drop im <b>Decks &amp; Layout</b>-Tab. Generierte Buttons (OBS · Wave Link · HWiNFO · …) ordnet das System in ihren eigenen <b>Kategorien</b> — eigene Kategorien gibt es bewusst nicht mehr.</>}</span>
       </div>
+      {warn && <div class="conn-toolbar"><span class="msg err">{warn}</span>
+        <button class="btn ghost small" onClick={() => setWarn('')}>✕</button></div>}
       {adding && (
-        <FunctionEditor button={seed()} options={options} isNew
+        <FunctionEditor button={seed()} options={options} isNew onWarn={setWarn}
           onSaved={() => { setAdding(false); onReload && onReload() }} onCancel={() => setAdding(false)} />
       )}
       <div class="sd-poolcat">
@@ -1597,7 +1602,7 @@ function PoolList({ buttons, resolved, options, onReload, title, hint, seedActio
         </div>
         {buttons.length === 0
           ? <div class="sd-wys-empty">{emptyHint || '— noch keine eigenen Buttons — „➕ Neuer Button" —'}</div>
-          : <div class="cards">{buttons.map((b) => <PoolCard key={b.id} b={b} vis={resolved[b.id]} options={options}
+          : <div class="cards">{buttons.map((b) => <PoolCard key={b.id} b={b} vis={resolved[b.id]} options={options} onWarn={setWarn}
                                                              allIds={buttons.map((x) => x.id)} onChanged={onReload} />)}</div>}
       </div>
     </div>
@@ -1609,7 +1614,7 @@ const instanceErrText = (r) => (r && r.plugin_instance_errors && r.plugin_instan
   ? 'Instanz-Datei nicht geschrieben (' + r.plugin_instance_errors.map((x) => x.key).join(', ') + ') — wird bei der nächsten Änderung bzw. beim Neustart nachgeholt'
   : ''
 
-function PoolCard({ b, vis, options, allIds, onChanged }) {
+function PoolCard({ b, vis, options, allIds, onChanged, onWarn }) {
   const [open, setOpen] = useState(false)
   const [msg, setMsg] = useState(null)
   const press = async (variant) => {
@@ -1623,7 +1628,7 @@ function PoolCard({ b, vis, options, allIds, onChanged }) {
     try {
       const r = await delJSON(`/api/streamdeck/buttons/${b.id}`)
       const warn = instanceErrText(r)
-      if (warn) setMsg({ ok: false, t: warn })
+      if (warn) { setMsg({ ok: false, t: warn }); onWarn && onWarn(warn) }
       onChanged && onChanged()
     }
     catch (e) { setMsg({ ok: false, t: String(e) }) }
@@ -1658,7 +1663,7 @@ function PoolCard({ b, vis, options, allIds, onChanged }) {
             <button class="btn ghost small" onClick={clone} title="1:1-Kopie dieser Funktion">⎘ Klonen</button>
             {msg && <span class={'msg ' + (msg.ok ? 'ok' : 'err')}>{msg.t}</span>}
           </div>
-          <FunctionEditor button={b} options={options} onSaved={onChanged} />
+          <FunctionEditor button={b} options={options} onSaved={onChanged} onWarn={onWarn} />
         </div>
       )}
     </div>
@@ -1817,7 +1822,7 @@ function FaderSource({ b, onPick }) {
   )
 }
 
-function FunctionEditor({ button, options, isNew, onSaved, onCancel }) {
+function FunctionEditor({ button, options, isNew, onSaved, onCancel, onWarn }) {
   const [b, setB] = useState(() => {
     // Defensive Normalisierung: ein (z.B. per API) unvollständig angelegter Button darf den Editor
     // NICHT crashen — MonitorEditor/StatesEditor erwarten monitor/states/default.
@@ -1908,6 +1913,7 @@ function FunctionEditor({ button, options, isNew, onSaved, onCancel }) {
       const used = [b.action, b.long_action].map((a) => (a && a.type === 'plugin_page' && a.instance) || '').filter(Boolean)
       discardDrafts(used); drafts.current = []
       const warn = instanceErrText(r)
+      if (warn && onWarn) onWarn(warn)
       setMsg(warn ? { ok: false, t: 'gespeichert — ' + warn } : { ok: true, t: 'gespeichert' }); onSaved && onSaved()
     } catch (e) { setMsg({ ok: false, t: String(e) }) }
     setBusy(false)
@@ -3367,7 +3373,7 @@ function ActionEditor({ action, options, onChange, replace, onPicked, onDraft, t
                   <button class="btn ghost small danger" title="Schritt entfernen"
                           onClick={() => setSteps(steps.filter((_, j) => j !== i))}>✕</button>
                 </div>
-                <ActionEditor action={step} options={options} onPicked={onPicked} onDraft={onDraft}
+                <ActionEditor action={step} options={options} onPicked={onPicked}
                   onChange={(patch) => { const n = steps.slice(); n[i] = { ...step, ...patch }; setSteps(n) }}
                   replace={(full) => { const n = steps.slice(); n[i] = full; setSteps(n) }} />
               </div>
@@ -3443,7 +3449,7 @@ function ActionEditor({ action, options, onChange, replace, onPicked, onDraft, t
         const MODE_LABEL = { categories: 'Abschnitte mit Seitenleiste', replace: 'Raster', radial: 'Radial' }
         return (
           <>
-            {(insts.length > 1 || p.can_create) && (
+            {(insts.length > 1 || (p.can_create && onDraft)) && (
               <div class="reward-row">
                 <span class="muted conn-label">Instanz</span>
                 <select class="reward-input" value={inst} disabled={presetBusy}
@@ -3464,7 +3470,9 @@ function ActionEditor({ action, options, onChange, replace, onPicked, onDraft, t
                           setPresetBusy(false)
                         }}>
                   {insts.map((i) => <option value={i.id}>{(i.icon || '') + ' ' + i.label}</option>)}
-                  {p.can_create && <option value="__new__">➕ Neue Instanz (eigener Ordner)</option>}
+                  {/* Nur wo ein gespeicherter Button die Instanz bindet (Kurz-/Langaktion), nicht in
+                      Makro-Schritten: dort zaehlt der Server keine Bindung (Codex R9 F17). */}
+                  {p.can_create && onDraft && <option value="__new__">➕ Neue Instanz (eigener Ordner)</option>}
                 </select>
               </div>)}
             {presetMsg && <p class={'muted sd-help ' + (presetMsg.ok ? 'ok' : 'err')}>{presetMsg.t}</p>}
