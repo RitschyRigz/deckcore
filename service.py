@@ -4982,6 +4982,9 @@ class DeckCoreService:
                 "refresh_min": _REFRESH_MIN, "refresh_max": _REFRESH_MAX,
                 "pool_categories": list(self._pool_categories),
                 "decks": self.decks(), "default_deck": _DEFAULT_DECK,
+                # vorgemerkte Plugin-Seiten (ID -> Instanz), auch wenn gerade unerreichbar: Werkzeuge
+                # legen fuer diese IDs keinen Ordner an (F04, Codex R13)
+                "plugin_pages": dict(sorted(self._plugin_page_ids.items())),
                 "look": dict(self._look),
                 # F15 (Codex R10): Editor zeigt einen Hinweis, dass Aenderungen nicht gespeichert werden
                 "buttons_unreadable": self.BUTTONS_UNREADABLE_MSG if getattr(self, "_buttons_unreadable", False) else ""}
