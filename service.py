@@ -603,6 +603,20 @@ def _count_executable(buttons) -> int:
     return sum(1 for b in (buttons or []) if _button_action_types(b) & _EXEC_ACTIONS)
 
 
+def _count_executable_events(plugins) -> int:
+    """Ausfuehrbare Aktionen in den Ereignissen am Plugin-Button einer Sicherung (Import-Hinweis):
+    sie laufen bei jedem Titel, ohne dass eine Taste sie zeigt (Strang deck-plugins-20261207-01)."""
+    configs = (plugins or {}).get("configs") if isinstance(plugins, dict) else None
+    n = 0
+    for cfg in (configs or {}).values():
+        events = (cfg or {}).get("events") if isinstance(cfg, dict) else None
+        for acts in (events or {}).values() if isinstance(events, dict) else ():
+            for a in acts if isinstance(acts, list) else ():
+                if set(_action_types(a)) & _EXEC_ACTIONS:
+                    n += 1
+    return n
+
+
 # ── Wave-Link-Button-Factory: EINE Wahrheit fürs Aussehen generierter WL-Buttons ──────
 # Sowohl die „1-Klick"-Generatoren (populate_wavelink) ALS AUCH der Integrationen-Tab
 # (integration_generate_selected) bauen exakt dieselben Wave-Link-Buttons. Diese reinen Helfer
@@ -3098,18 +3112,22 @@ class DeckCoreService:
             self._runtime.mkdir(parents=True, exist_ok=True)
             payload = json.dumps(self._persisted_state(), ensure_ascii=False, indent=2)
             self._file.write_text(payload, encoding="utf-8")
-            self._snapshot(payload)
+            self._snapshot()            # Snapshot = Export (mit Plugin-Teil), nicht nur die Button-Datei
         except Exception as e:  # noqa: BLE001
             log.error("streamdeck_buttons.json schreiben fehlgeschlagen: %s", e)
 
     # ── Backup / Umzug: portable Export-/Import-Datei (Config + Icons) + rollierende Auto-Snapshots ──
-    def _snapshot(self, payload: str, force: bool = False) -> None:
-        """Rollierender Auto-Snapshot (gedrosselt ~5 min, letzte 12) — Sicherheitsnetz gegen Fehl-Edits/Verlust."""
+    def _snapshot(self, payload: "Optional[str]" = None, force: bool = False) -> None:
+        """Rollierender Auto-Snapshot (gedrosselt ~5 min, letzte 12) — Sicherheitsnetz gegen Fehl-Edits/Verlust.
+        Ohne ``payload`` der vollstaendige Export samt Plugin-Teil (Seiten, Schalter, Instanzen), erst
+        gebaut, wenn ein Snapshot faellig ist."""
         try:
             now = time.monotonic()
             if not force and now - self._snap_t < 300.0:
                 return
             self._snap_t = now
+            if payload is None:
+                payload = json.dumps(self.export_state(), ensure_ascii=False, indent=2)
             bdir = self._runtime / "streamdeck_backups"
             bdir.mkdir(parents=True, exist_ok=True)
             (bdir / ("snap_" + time.strftime("%Y%m%d_%H%M%S") + ".json")).write_text(payload, encoding="utf-8")
@@ -3120,8 +3138,12 @@ class DeckCoreService:
             pass
 
     def export_state(self) -> dict:
-        """Vollständige, portable Config (= was _save schreibt). Für Backup/Umzug auf einen anderen Rechner."""
-        return json.loads(json.dumps(self._persisted_state()))
+        """Vollständige, portable Config (= was _save schreibt) plus Plugin-Teil (``plugins``: Seiten,
+        Schalter, Ereignisse, angelegte Instanzen — sie stehen in den Instanz-Configs, nicht in der
+        Button-Datei). Für Backup/Umzug auf einen anderen Rechner."""
+        out = json.loads(json.dumps(self._persisted_state()))
+        out["plugins"] = self._plugins_backup()
+        return out
 
     def import_state(self, data: dict) -> dict:
         """Config aus einem Backup ZURÜCKSPIELEN (überschreibt Buttons/Decks/Pool-Kategorien/Tick). Sichert vorher den alten Stand."""
@@ -3148,12 +3170,16 @@ class DeckCoreService:
             self._removed = {r for r in self._removed if not r.startswith(gen)}
         self._buttons_unreadable = False      # bewusstes Zurueckspielen darf die Datei ersetzen (F15)
         with self._library_mutation_lock:
+            # Plugin-Teil VOR dem Speichern/Neuladen: _load baut die Plugin-Seiten aus den Instanz-
+            # Configs und wandelt Ordner-Oeffner um (Modell 8).
+            plugins = self._restore_plugins_backup(data)
             self._apply_library_aliases()     # umgezogene Tracks: Tasten auf die aktuelle Kennung
             self._save()
         self._load()          # normalisieren: Default-Deck garantieren, Decks sanitizen, Defaults additiv seeden
+        self._reap_plugin_instances()          # angelegte Instanz ohne Oeffner in der Sicherung endet
         if gen:
             self.prepare_generated(rescan=True)    # Zurueckspielen = bewusster Abgleich
-        return {"ok": True, "buttons": len(self._buttons), "decks": len(self._decks)}
+        return {"ok": True, "buttons": len(self._buttons), "decks": len(self._decks), "plugins": plugins}
 
     def export_zip(self, icons_dir=None) -> bytes:
         """Portable Backup-Datei (ZIP): Config + Custom-Icons. ``icons_dir`` = Host-Icon-Ordner (optional)."""
@@ -3164,7 +3190,8 @@ class DeckCoreService:
             z.writestr("streamdeck_buttons.json", json.dumps(cfg, ensure_ascii=False, indent=1))
             z.writestr("manifest.json", json.dumps({"kind": "rigzdeck-backup", "version": 1,
                        "created": time.strftime("%Y-%m-%d %H:%M:%S"),
-                       "buttons": len(cfg.get("buttons") or []), "decks": len(cfg.get("decks") or [])}))
+                       "buttons": len(cfg.get("buttons") or []), "decks": len(cfg.get("decks") or []),
+                       "plugins": len((cfg.get("plugins") or {}).get("configs") or {})}))
             if icons_dir and Path(icons_dir).is_dir():
                 for f in Path(icons_dir).iterdir():
                     if f.is_file():
@@ -3186,7 +3213,8 @@ class DeckCoreService:
                         (d / safe).write_bytes(z.read(nm)); n_ic += 1
         res = self.import_state(cfg)
         res["icons"] = n_ic
-        res["executable"] = _count_executable(cfg.get("buttons") or [])   # für den Import-Sicherheits-Hinweis
+        res["executable"] = (_count_executable(cfg.get("buttons") or [])     # für den Import-Sicherheits-Hinweis
+                             + _count_executable_events(cfg.get("plugins")))
         return res
 
     def list_backups(self) -> list:
@@ -7069,30 +7097,7 @@ class DeckCoreService:
         if not deck.get("plugin"):
             # Erst die Seite sicher in der Instanz, dann die Oeffner: ohne bestaetigte Seite bleibt
             # der Altstand unveraendert (F13, Codex R5).
-            values = self._plugin_page_values(deck)
-            # Standard der Seite = WIRKSAMES Verhalten des bisherigen Oeffners (Ansicht, Schliessen
-            # nach Titel) — ein Ordner-Oeffner ohne eigene Wahl blieb offen (F01, Codex R12). Ein schon
-            # vorbereiteter Plugin-Oeffner derselben Instanz (Apply-Skript vor dem Datenschritt) zaehlt
-            # mit seinen ausdruecklichen Werten.
-            modes = {m for m, _l in self.PLUGIN_PAGE_MODES}
-            for b in self._buttons:
-                acts = [b[k] for k in ("action", "long_action") if isinstance(b.get(k), dict)]
-                legacy = next((a for a in acts if a.get("type") == "open_deck"
-                               and str(a.get("deck") or "") == did), None)
-                if legacy is not None:
-                    mode, close = self._opener_behaviour(legacy)
-                    if mode in modes:
-                        values["mode"] = mode
-                    values["close_on_action"] = close
-                    break
-                prepared = next((a for a in acts if a.get("type") == "plugin_page"
-                                 and self._plugin_instance(a) == str(key)), None)
-                if prepared is not None:
-                    if prepared.get("mode") in modes:
-                        values["mode"] = prepared["mode"]
-                    if isinstance(prepared.get("close_on_action"), bool):
-                        values["close_on_action"] = prepared["close_on_action"]
-                    break
+            values = self._legacy_page_values(str(key), deck, did)
             if not self._plugin_write_config(lib, page=values):
                 return {"ok": False, "reason": "page_not_written", "deck": did}
             page_written = True
@@ -7101,6 +7106,158 @@ class DeckCoreService:
         openers += self._adopt_plugin_openers(key, did)
         self._save(); self._schedule_recompute(); self._publish_cfg()
         return {"ok": True, "page_written": page_written, "openers": openers, "deck": did}
+
+    def _legacy_page_values(self, key: str, deck: dict, did: str) -> dict:
+        """Seiten-Einstellung aus einer gespeicherten Ordner-Seite (Datenschritt, Import alter
+        Sicherungen). Standard der Seite = WIRKSAMES Verhalten des bisherigen Oeffners (Ansicht,
+        Schliessen nach Titel) — ein Ordner-Oeffner ohne eigene Wahl blieb offen (F01, Codex R12). Ein
+        schon vorbereiteter Plugin-Oeffner derselben Instanz (Apply-Skript vor dem Datenschritt) zaehlt
+        mit seinen ausdruecklichen Werten."""
+        values = self._plugin_page_values(deck)
+        modes = {m for m, _l in self.PLUGIN_PAGE_MODES}
+        for b in self._buttons:
+            acts = [b[k] for k in ("action", "long_action") if isinstance(b.get(k), dict)]
+            legacy = next((a for a in acts if a.get("type") == "open_deck"
+                           and str(a.get("deck") or "") == did), None)
+            if legacy is not None:
+                mode, close = self._opener_behaviour(legacy)
+                if mode in modes:
+                    values["mode"] = mode
+                values["close_on_action"] = close
+                break
+            prepared = next((a for a in acts if a.get("type") == "plugin_page"
+                             and self._plugin_instance(a) == str(key)), None)
+            if prepared is not None:
+                if prepared.get("mode") in modes:
+                    values["mode"] = prepared["mode"]
+                if isinstance(prepared.get("close_on_action"), bool):
+                    values["close_on_action"] = prepared["close_on_action"]
+                break
+        return values
+
+    # ── Sicherung der Plugins (Strang deck-plugins-20261207-01, Bauabschnitt 5, Modell 8) ─────────
+    # Seiten, Schalter und Ereignisse der Plugins stehen in der Instanz-Config (eine Wahrheit,
+    # Modell 3), nicht in der Button-Datei. Export und Auto-Snapshot tragen sie deshalb als eigenen
+    # Teil ``plugins``: je Instanz die Felder des Buttons (Schalter ausdruecklich, damit der Import
+    # sie genau wiederherstellt), fuer eine angelegte Instanz Datensatz und ganze Config. Ein alter
+    # Stand ohne diesen Teil wird beim Import umgewandelt wie im Datenschritt: Ordner-Seite wird
+    # Seiten-Einstellung, Ordner-Oeffner wird Plugin-Button, Schalter auf die Vorgabe der Anmeldung.
+    PLUGIN_BACKUP_VERSION = 1
+    PLUGIN_BACKUP_FIELDS = ("page", "connections", "events")
+
+    def _plugins_backup(self) -> dict:
+        configs: dict = {}
+        for key in self._plugin_libs():
+            try:
+                cfg = dict(self._plugin_entry(key)["get"]().config() or {})
+            except Exception as e:  # noqa: BLE001 - eine unlesbare Instanz bremst den Export nicht
+                log.warning("Sicherung: Config von %s nicht lesbar: %s", key, e)
+                continue
+            if key in self._plugin_instances:
+                out = json.loads(json.dumps(cfg))
+            else:
+                out = {f: json.loads(json.dumps(cfg[f])) for f in self.PLUGIN_BACKUP_FIELDS if f in cfg}
+            reg = self._connections.get(str(key))
+            if reg:
+                out["connections"] = self.connection_values(key)
+                if reg["events"]:
+                    out["events"] = out.get("events") if isinstance(out.get("events"), dict) else {}
+            configs[key] = out
+        return {"version": self.PLUGIN_BACKUP_VERSION,
+                "instances": [dict(r) for r in self._plugin_instances.values()], "configs": configs}
+
+    def _backup_values(self, key: str, cfg: dict) -> dict:
+        """Werte einer Instanz aus der Sicherung, so wie sie in die Config gehen: eine angelegte
+        Instanz bekommt ihre ganze Config, sonst nur die Felder des Buttons. Schalter nur als
+        Wahrheitswerte, Ereignisse nur als Aktionslisten ohne Seitenoeffner (F21)."""
+        vals = dict(cfg) if key in self._plugin_instances else \
+            {f: cfg[f] for f in self.PLUGIN_BACKUP_FIELDS if f in cfg}
+        if "connections" in vals:
+            raw = vals["connections"] if isinstance(vals["connections"], dict) else {}
+            vals["connections"] = {str(k): v for k, v in raw.items() if isinstance(v, bool)}
+        if "events" in vals:
+            raw = vals["events"] if isinstance(vals["events"], dict) else {}
+            hooks = {h for h, _l in self.EVENT_FIELDS}
+            vals["events"] = {h: [a for a in acts if isinstance(a, dict) and not self._nav_only_in([a])]
+                              for h, acts in raw.items() if h in hooks and isinstance(acts, list)}
+        if "page" in vals and not isinstance(vals["page"], dict):
+            vals.pop("page")
+        return json.loads(json.dumps(vals))
+
+    def _restore_plugins_backup(self, data: dict) -> dict:
+        """Plugin-Teil einer Sicherung zurueckspielen (Buttons und Decks sind schon uebernommen,
+        gespeichert wird danach). Rueckgabe = Bericht fuer den Editor."""
+        plugins = data.get("plugins") if isinstance(data.get("plugins"), dict) else None
+        configs = (plugins or {}).get("configs")
+        configs = configs if isinstance(configs, dict) else {}
+        report: dict = {"backup": plugins is not None, "written": [], "created": [], "converted": [],
+                        "defaults": [], "skipped": [], "failed": []}
+        # 1) Angelegte Instanzen, die ein Button der Sicherung oeffnet, wiederherstellen (wie beim Start:
+        #    ohne Oeffner kommt keine Instanz wieder).
+        created: set = set()
+        if plugins is not None and not getattr(self, "_plugin_instances_unreadable", False):
+            for raw in plugins.get("instances") or []:
+                if not (isinstance(raw, dict) and raw.get("id") and raw.get("plugin")
+                        and raw.get("prefix") and raw.get("meta_prefix")):
+                    continue
+                key = str(raw["id"])
+                if key in self._libraries or key in self._plugin_instances or not self._plugin_instance_refs(key):
+                    continue
+                rec = dict(json.loads(json.dumps(raw)), bound=True)
+                cfg = configs.get(key) if isinstance(configs.get(key), dict) else {}
+                self._plugin_instances[key] = rec            # damit _backup_values die ganze Config nimmt
+                seed = self._backup_values(key, cfg) or None
+                self._plugin_instances.pop(key, None)
+                ok, reason = self._spawn_plugin_instance(rec, seed=seed)
+                if ok:
+                    created.add(key)
+                    report["created"].append(key)
+                else:
+                    self._plugin_instances.pop(key, None)
+                    report["failed"].append({"key": key, "reason": reason})
+            if created and not self._save_plugin_instance_records():
+                report["failed"].append({"key": "", "reason": "instances_not_written"})
+        # 2) Werte je Instanz (Seite, Schalter, Ereignisse; angelegte Instanz: ganze Config).
+        for key, cfg in configs.items():
+            key = str(key)
+            entry = self._plugin_entry(key)
+            if not entry or not isinstance(cfg, dict):
+                report["skipped"].append(key)
+                continue
+            if key in created:
+                continue
+            vals = self._backup_values(key, cfg)
+            if not vals:
+                continue
+            if self._plugin_write_config(entry["get"](), **vals):
+                report["written"].append(key)
+            else:
+                report["failed"].append({"key": key, "reason": "config_not_written"})
+        # 3) Altstand: eine Ordner-Seite der Sicherung (ohne Seiten-Wert im Plugin-Teil) wird die
+        #    Seiten-Einstellung ihrer Instanz; die Oeffner wandelt _load (_ensure_plugin_page) um.
+        for key in self._plugin_libs():
+            if self._plugin_page_owner(key) != key or "page" in (configs.get(key) or {}):
+                continue
+            did = self._library_meta(key)["deck_id"]
+            deck = next((d for d in self._decks if isinstance(d, dict) and d.get("id") == did
+                         and not d.get("plugin")), None) if did else None
+            if deck is None:
+                continue
+            if self._plugin_write_config(self._plugin_entry(key)["get"](),
+                                         page=self._legacy_page_values(key, deck, did)):
+                report["converted"].append(key)
+            else:
+                report["failed"].append({"key": key, "reason": "page_not_written"})
+        # 4) Altimport ohne Plugin-Teil: Schalter auf die Vorgabe der Anmeldung (wie der Datenschritt).
+        if plugins is None:
+            for key, reg in list(self._connections.items()):
+                entry = self._libraries.get(key)
+                if entry is None or key in self._plugin_instances:
+                    continue
+                defaults = {s["id"]: s["default"] for s in reg["specs"] if s["kind"] == "switch"}
+                if defaults and self._plugin_write_config(entry["get"](), connections=defaults):
+                    report["defaults"].append(key)
+        return report
 
     def plugins(self) -> list[dict]:
         """Plugin-Arten mit Instanzen fuer den Editor: Typ-Auswahl und Seitenziel."""
