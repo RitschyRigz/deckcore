@@ -1604,6 +1604,11 @@ function PoolList({ buttons, resolved, options, onReload, title, hint, seedActio
   )
 }
 
+// F15 (Codex R8): Bindung/Ende einer Plugin-Instanz nicht geschrieben -> sichtbar statt still ok.
+const instanceErrText = (r) => (r && r.plugin_instance_errors && r.plugin_instance_errors.length)
+  ? 'Instanz-Datei nicht geschrieben (' + r.plugin_instance_errors.map((x) => x.key).join(', ') + ') — wird bei der nächsten Änderung bzw. beim Neustart nachgeholt'
+  : ''
+
 function PoolCard({ b, vis, options, allIds, onChanged }) {
   const [open, setOpen] = useState(false)
   const [msg, setMsg] = useState(null)
@@ -1615,7 +1620,12 @@ function PoolCard({ b, vis, options, allIds, onChanged }) {
     } catch (e) { setMsg({ ok: false, t: String(e) }) }
   }
   const del = async () => {
-    try { await delJSON(`/api/streamdeck/buttons/${b.id}`); onChanged && onChanged() }
+    try {
+      const r = await delJSON(`/api/streamdeck/buttons/${b.id}`)
+      const warn = instanceErrText(r)
+      if (warn) setMsg({ ok: false, t: warn })
+      onChanged && onChanged()
+    }
     catch (e) { setMsg({ ok: false, t: String(e) }) }
   }
   const clone = async () => {
@@ -1820,6 +1830,18 @@ function FunctionEditor({ button, options, isNew, onSaved, onCancel }) {
   })
   const [msg, setMsg] = useState(null)
   const [busy, setBusy] = useState(false)
+  // Entwurfs-Instanzen (Codex R8 F17): „Neue Instanz" legt sie sofort an. Wird der Editor ohne
+  // Speichern verlassen (Abbrechen, zuklappen) oder ein anderer Entwurf gespeichert, raeumt er sie
+  // ueber die DELETE-Route wieder ab. Deren in_use-Pruefung schuetzt eine Instanz, die inzwischen
+  // ein anderer gespeicherter Button oeffnet.
+  const drafts = useRef([])
+  const discardDrafts = (keep = []) => {
+    const gone = drafts.current.filter((k) => !keep.includes(k))
+    drafts.current = drafts.current.filter((k) => keep.includes(k))
+    gone.forEach((k) => delJSON('/api/streamdeck/plugin_instances/' + encodeURIComponent(k)).catch(() => {}))
+  }
+  useEffect(() => () => discardDrafts(), [])
+  const onDraft = (k) => { if (k && !drafts.current.includes(k)) drafts.current.push(k) }
   // Vorlage/Preset: füllt Überwachung + Zustände + Symbol passend zur Aktion vor. AUTO bei neuen
   // Buttons; sobald der User Überwachung/Zustände/Standard selbst ändert, stoppt das Auto-Füllen.
   const [presetOn, setPresetOn] = useState(!!isNew)
@@ -1881,8 +1903,12 @@ function FunctionEditor({ button, options, isNew, onSaved, onCancel }) {
     if (!id) { setMsg({ ok: false, t: 'ID fehlt' }); return }
     setBusy(true); setMsg(null)
     try {
-      await postJSON('/api/streamdeck/buttons', { ...b, id })
-      setMsg({ ok: true, t: 'gespeichert' }); onSaved && onSaved()
+      const r = await postJSON('/api/streamdeck/buttons', { ...b, id })
+      // Gespeichert: der gewaehlte Entwurf ist jetzt gebunden; andere Entwuerfe dieses Editors weg.
+      const used = [b.action, b.long_action].map((a) => (a && a.type === 'plugin_page' && a.instance) || '').filter(Boolean)
+      discardDrafts(used); drafts.current = []
+      const warn = instanceErrText(r)
+      setMsg(warn ? { ok: false, t: 'gespeichert — ' + warn } : { ok: true, t: 'gespeichert' }); onSaved && onSaved()
     } catch (e) { setMsg({ ok: false, t: String(e) }) }
     setBusy(false)
   }
@@ -1899,7 +1925,7 @@ function FunctionEditor({ button, options, isNew, onSaved, onCancel }) {
                  onInput={(e) => set({ label: e.currentTarget.value })} />
         </div>
         {b.render === 'fader' && <FaderSource b={b} onPick={(patch) => { stopPreset(); setB({ ...b, ...patch }) }} />}
-        <ActionEditor action={b.action} options={options} onChange={setAction} replace={(a) => set({ action: a })}
+        <ActionEditor action={b.action} options={options} onChange={setAction} replace={(a) => set({ action: a })} onDraft={onDraft}
           onPicked={(info) => set({
             label: b.label || info.name,
             default: { ...b.default, image: info.icon_url || (b.default || {}).image, title: (b.default || {}).title || info.name },
@@ -1914,7 +1940,7 @@ function FunctionEditor({ button, options, isNew, onSaved, onCancel }) {
         ) : null) : b.long_action ? (
           <>
             <ActionEditor action={b.long_action} options={options} onChange={setLongAction}
-              replace={(a) => set({ long_action: a })} onPicked={() => {}}
+              replace={(a) => set({ long_action: a })} onPicked={() => {}} onDraft={onDraft}
               title="⏱ Langer Druck" hint="— was beim Halten passiert (kurzes Tippen = Aktion oben)" />
             <div class="reward-row" style="margin:4px 0 2px;align-items:center">
               <span class="muted conn-label">Halten ab</span>
@@ -1959,7 +1985,7 @@ function FunctionEditor({ button, options, isNew, onSaved, onCancel }) {
                       onStates={(s) => { stopPreset(); set({ states: s }) }} onDefault={setDefault} />
         <div class="card-foot row">
           <button class="btn" disabled={busy} onClick={save}>{isNew ? 'Anlegen' : 'Speichern'}</button>
-          {onCancel && <button class="btn ghost small" onClick={onCancel}>Abbrechen</button>}
+          {onCancel && <button class="btn ghost small" onClick={() => { discardDrafts(); onCancel() }}>Abbrechen</button>}
           {msg && <span class={'msg ' + (msg.ok ? 'ok' : 'err')}>{msg.t}</span>}
         </div>
       </div>
@@ -3219,7 +3245,7 @@ function StateMapEditor({ map, eaActions, onChange }) {
   )
 }
 
-function ActionEditor({ action, options, onChange, replace, onPicked, title = '⚡ Aktion', hint = '— was beim Tastendruck passiert' }) {
+function ActionEditor({ action, options, onChange, replace, onPicked, onDraft, title = '⚡ Aktion', hint = '— was beim Tastendruck passiert' }) {
   const t = action.type || 'none'
   const proc = (options.processes || []).find((p) => p.key === action.process)
   const [obsScenes, setObsScenes] = useState([])
@@ -3341,7 +3367,7 @@ function ActionEditor({ action, options, onChange, replace, onPicked, title = '�
                   <button class="btn ghost small danger" title="Schritt entfernen"
                           onClick={() => setSteps(steps.filter((_, j) => j !== i))}>✕</button>
                 </div>
-                <ActionEditor action={step} options={options} onPicked={onPicked}
+                <ActionEditor action={step} options={options} onPicked={onPicked} onDraft={onDraft}
                   onChange={(patch) => { const n = steps.slice(); n[i] = { ...step, ...patch }; setSteps(n) }}
                   replace={(full) => { const n = steps.slice(); n[i] = full; setSteps(n) }} />
               </div>
@@ -3429,6 +3455,7 @@ function ActionEditor({ action, options, onChange, replace, onPicked, title = '�
                           try {
                             const r = await postJSON('/api/streamdeck/plugin_instances', { plugin: action.plugin })
                             if (!r || !r.key) throw new Error('nicht angelegt')
+                            onDraft && onDraft(r.key)   // F17: bis zum Speichern ein Entwurf dieses Editors
                             const d = await getJSON('/api/streamdeck/registry')
                             setPlugOpts((d.options && d.options.plugins) || [])
                             onChange({ instance: r.key })

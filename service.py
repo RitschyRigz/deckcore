@@ -1778,6 +1778,8 @@ class DeckCoreService:
         self._plugin_kinds: dict[str, dict] = {}
         self._plugin_instances: dict[str, dict] = {}
         self._plugin_instance_listeners: list = []
+        self._plugin_instance_failures: list = []   # letzter Abgleich: nicht geschriebene Bindung/Ende (F15)
+        self._plugin_instances_dirty = False         # letzter Schreibversuch gescheitert -> erneut versuchen
         self._retired_prefixes: set = set()   # beendete Instanzen: ein spaeter Abgleich legt nichts mehr an
         self._winaudio_cache: tuple = (None, 0.0)   # (Standard-Render-id, ts) — geteilt für alle winaudio_default-Buttons
         self._winaudio_devs_cache: tuple = (None, 0.0)   # (aktive Render-Geräteliste, ts) — für Namens-Auflösung
@@ -2876,6 +2878,7 @@ class DeckCoreService:
 
     # ── Registry-Persistenz ──────────────────────────────────────────────
     def _load(self) -> None:
+        self._buttons_unreadable = False
         data: list = []
         raw_decks = None
         legacy_layout = None
@@ -2908,6 +2911,9 @@ class DeckCoreService:
             except Exception as e:  # noqa: BLE001
                 log.warning("streamdeck_buttons.json unlesbar: %s", e)
                 data = []
+                # Ohne lesbare Buttons laesst sich nicht sagen, welche Plugin-Instanz noch einen
+                # Oeffner hat: der Wiederanlauf-Abgleich bleibt dann aus (F15, Codex R8).
+                self._buttons_unreadable = True
         # Additives Seeding + Schema-Migration der Default-Buttons (Funktions-Pool). Fehlende
         # ergänzen; bestehende NUR bei höherem "_v" ersetzen (Schema-Upgrade). Buttons ohne
         # "_v" bleiben unangetastet → User-Anpassungen an eigenen Buttons gehen nicht verloren.
@@ -4930,6 +4936,8 @@ class DeckCoreService:
                 a = b.get(k)
                 if isinstance(a, dict) and a.get("type") == "plugin_page":
                     a["deck"] = self._plugin_target(a)   # Navigationsziel fuers Panel (nur Ausgabe)
+                    if a.get("instance") and not self._plugin_instance(a):
+                        a["unavailable"] = "Instanz nicht verfügbar"   # F16: nie die erste stattdessen
                     # Standard der Seite fuer Oeffner ohne eigene Wahl (F01, Codex R5; nur Ausgabe):
                     page = self._deck(a["deck"]) if a["deck"] else None
                     a["page_mode"] = (page or {}).get("page_mode") or self.PLUGIN_PAGE_MODE_DEFAULT
@@ -5022,6 +5030,9 @@ class DeckCoreService:
         self._schedule_recompute()
         self._publish_cfg()
         self._reap_plugin_instances()   # umgebunden: Instanz ohne Button endet (Modell 6)
+        if self._plugin_instance_failures:
+            # F15: sichtbar im Editor (nur Antwort, der gespeicherte Button bleibt unveraendert)
+            return {**button, "plugin_instance_errors": list(self._plugin_instance_failures)}
         return button
 
     def delete_button(self, bid: str) -> dict:
@@ -5042,8 +5053,12 @@ class DeckCoreService:
         self._save()
         self._publish()
         self._publish_cfg()
+        # Zahl VOR dem Abgleich: die Tasten einer dabei beendeten Instanz zaehlen nicht als geloescht
+        out = {"deleted": before - len(self._buttons), "items_removed": removed_items}
         self._reap_plugin_instances()   # letzter Button weg: Instanz endet (Modell 6)
-        return {"deleted": before - len(self._buttons), "items_removed": removed_items}
+        if self._plugin_instance_failures:
+            out["plugin_instance_errors"] = list(self._plugin_instance_failures)   # F15: sichtbar
+        return out
 
     PRESS_VARIANTS = ("short", "long")
 
@@ -6262,8 +6277,15 @@ class DeckCoreService:
                 if isinstance(r, dict) and r.get("id") and r.get("plugin")]
 
     def _save_plugin_instance_records(self) -> bool:
+        """Stand im Speicher atomar schreiben. Scheitert es, bleibt ``_plugin_instances_dirty`` stehen:
+        der naechste Abgleich schreibt erneut (F15), der Neustart gleicht mit den Oeffnern ab."""
         if getattr(self, "_plugin_instances_unreadable", False):
             return False
+        ok = self._write_plugin_instance_records()
+        self._plugin_instances_dirty = not ok
+        return ok
+
+    def _write_plugin_instance_records(self) -> bool:
         p = self._plugin_instances_path()
         doc = {"instances": [dict(r) for r in self._plugin_instances.values()]}
         try:
@@ -6282,10 +6304,29 @@ class DeckCoreService:
         if recs is None:
             self._plugin_instances_unreadable = True
             return
+        # Abgleich mit den gespeicherten Oeffnern (F15, Codex R8): Hat ein Button die Instanz,
+        # ist sie gebunden, auch wenn das Binden vorher nicht geschrieben wurde. Ohne Oeffner
+        # kommt sie nicht wieder: ein gebundener Datensatz hat seinen letzten Button verloren
+        # (Ende nicht geschrieben), ein ungebundener ist ein Entwurf aus einer frueheren Sitzung.
+        # Bei unlesbarer Button-Datei bleibt der Abgleich aus (alles kommt wie gespeichert).
+        reconcile = not getattr(self, "_buttons_unreadable", False)
+        changed = False
         for rec in recs:
             if rec["id"] in self._libraries:
                 continue
+            if reconcile:
+                refs = self._plugin_instance_refs(rec["id"])
+                if not refs:
+                    log.info("Plugin-Instanz %s ohne Oeffner (%s): nicht wieder angemeldet", rec["id"],
+                             "Ende nachgeholt" if rec.get("bound") else "Entwurf verworfen")
+                    changed = True
+                    continue
+                if not rec.get("bound"):
+                    rec["bound"] = True
+                    changed = True
             self._spawn_plugin_instance(rec)
+        if changed and not self._save_plugin_instance_records():
+            log.error("Plugin-Instanzen: Abgleich nach dem Start nicht geschrieben (naechster Start gleicht erneut ab)")
 
     def _spawn_plugin_instance(self, rec: dict, seed: "Optional[dict]" = None) -> "tuple[bool, str]":
         """Mediathek einer Instanz bauen, bei ``seed`` ihre erste Config schreiben, dann anmelden.
@@ -6390,7 +6431,8 @@ class DeckCoreService:
             else:
                 self._loop.call_soon_threadsafe(t.cancel)
         try:
-            lib.stop()
+            # close(): stoppt UND sperrt weitere Starts, auch einen schon angenommenen Druck (F03).
+            (getattr(lib, "close", None) or lib.stop)()
         except Exception as e:  # noqa: BLE001
             log.warning("Plugin-Instanz %s: Stopp fehlgeschlagen: %s", key, e)
         prefix = str(entry.get("prefix") or "")
@@ -6423,29 +6465,42 @@ class DeckCoreService:
             return {"ok": False, "reason": "in_use", "buttons": refs}
         with self._library_mutation_lock:
             lib, n = self._retire_plugin_instance(key)
-            rec = self._plugin_instances.pop(key, None)
-            if not self._save_plugin_instance_records() and rec is not None:
-                log.error("Plugin-Instanz %s beendet, Datensatz aber nicht geloescht", key)
+            self._plugin_instances.pop(key, None)
+            written = self._save_plugin_instance_records()
         self._emit_plugin_instance("removed", key, lib)
         self._save(); self._schedule_recompute(); self._publish_cfg()
         log.info("Plugin-Instanz beendet: %s (%d Tasten entfernt)", key, n)
-        return {"ok": True, "key": key, "removed_buttons": n}
+        if not written:
+            # F15 (Codex R8): nicht still ok. Die Instanz ist beendet (der Button ist weg, sie soll
+            # nicht weiterspielen); nur die Datensatzdatei hinkt. Der naechste Abgleich schreibt
+            # erneut, und der Neustart meldet eine Instanz ohne Oeffner ohnehin nicht wieder an.
+            log.error("Plugin-Instanz %s beendet, Datensatzdatei aber nicht geschrieben", key)
+            return {"ok": True, "key": key, "removed_buttons": n, "written": False,
+                    "warning": "instances_not_written"}
+        return {"ok": True, "key": key, "removed_buttons": n, "written": True}
 
     def _reap_plugin_instances(self) -> list:
         """Nach einer Button-Aenderung: Instanzen, die ein Button oeffnet, gelten als gebunden; eine
         gebundene Instanz ohne oeffnenden Button (letzter Button geloescht oder umgebunden) endet."""
-        changed, reaped = False, []
+        newly, reaped, failed = [], [], []
         for key, rec in list(self._plugin_instances.items()):
             refs = self._plugin_instance_refs(key)
             if refs and not rec.get("bound"):
-                rec["bound"] = True
-                changed = True
+                rec["bound"] = True          # Wahrheit = gespeicherter Oeffner (Button-Datei)
+                newly.append(key)
             elif not refs and rec.get("bound") and key in self._libraries:
                 reaped.append(key)
-        if changed:
-            self._save_plugin_instance_records()
+        if newly or getattr(self, "_plugin_instances_dirty", False):
+            # F15 (Codex R8): Ergebnis auswerten. Scheitert es, meldet die Button-Aenderung den
+            # Fehler, und jede weitere versucht es erneut; der Neustart bindet ueber den Oeffner.
+            if not self._save_plugin_instance_records():
+                log.error("Plugin-Instanzen: Datensatzdatei nicht geschrieben (Bindung %s)", ", ".join(newly) or "-")
+                failed.extend({"key": k, "reason": "bind_not_written"} for k in newly)
         for key in reaped:
-            self.remove_plugin_instance(key)
+            res = self.remove_plugin_instance(key)
+            if not res.get("ok") or res.get("written") is False:
+                failed.append({"key": key, "reason": res.get("warning") or res.get("reason") or "remove_failed"})
+        self._plugin_instance_failures = failed
         return reaped
 
     def _build_jukebox_instance(self, rec: dict):
@@ -6917,11 +6972,12 @@ class DeckCoreService:
         return list(out.values())
 
     def _plugin_instance(self, action: dict) -> str:
-        """Instanz eines Plugin-Buttons: die genannte, sonst die erste ihrer Art."""
+        """Instanz eines Plugin-Buttons. Nennt der Button eine Instanz, gilt NUR diese ("" wenn sie
+        fehlt, z. B. bei unlesbarer Instanzdatei); nur ohne Angabe die erste ihrer Art (F16)."""
         a = action or {}
         kind, inst = str(a.get("plugin") or ""), str(a.get("instance") or "")
-        if inst and (self._libraries.get(inst) or {}).get("plugin") == kind:
-            return inst
+        if inst:
+            return inst if (self._libraries.get(inst) or {}).get("plugin") == kind else ""
         libs = self._plugin_libs(kind)
         return libs[0] if libs else ""
 
@@ -6937,6 +6993,8 @@ class DeckCoreService:
         # Wie „Ordner": die Navigation macht das Panel (Ziel aus der Registry), serverseitig ein
         # No-op-Erfolg, damit ein Druck von reiner Hardware ehrlich quittiert wird.
         target = self._plugin_target(action)
+        if (action or {}).get("instance") and not self._plugin_instance(action):
+            return {"success": False, "message": "Instanz nicht verfügbar"}
         if not target:
             return {"success": False, "message": "Plugin ohne erreichbare Seite"}
         return {"success": True, "message": f"Plugin-Seite: {target}"}

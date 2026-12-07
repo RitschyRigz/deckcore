@@ -483,6 +483,14 @@ class Jukebox:
         # (0..130 wie mpv). None/Fehler = ``config.volume``. Der Wert gilt bis zum Ende der
         # Wiedergabe und ist die Basis aller Duck-Rampen; ``set_base_volume`` aendert ihn live.
         self.base_volume_for: Optional[Callable[[dict, str, str], Optional[float]]] = None
+        # ``held_duck_level()`` (optional): wirksamer Pegel (0..1) der Halter, die das Medium
+        # gerade absenken (Alert, Zuschauer-TTS, Deck-Taste), sonst None. Ein Titel, der waehrend
+        # eines Halters startet, beginnt damit abgesenkt; das Loslassen holt ihn wie jeden
+        # gesenkten Titel hoch (Codex R8 F18, Strang deck-plugins-20261207-01).
+        self.held_duck_level: Optional[Callable[[], Optional[float]]] = None
+        # Beendet (close()): keine neue Wiedergabe mehr, auch nicht aus einem Druck, der vor dem
+        # Ende angenommen wurde und erst danach den Player-Start erreicht (Codex R8 F03).
+        self._closed = False
         # In-Prozess-Zuhoerer fuer Zustandswechsel (Hosts), zusaetzlich zum Bus-``publish``.
         self.listeners: list[Callable[[dict], None]] = []
         self._lyrics_cache: dict[str, tuple] = {}
@@ -1403,6 +1411,8 @@ class Jukebox:
     # -- Steuerung -----------------------------------------------------------------------
     def play(self, track_id: str, *, style_override: str = "", request_id: str = "",
              direct: bool = False) -> dict:
+        if self._closed:
+            return {"ok": False, "reason": "closed"}
         t = self.track(track_id)
         if not t:
             return {"ok": False, "reason": f"unbekannter Track: {track_id}"}
@@ -1433,6 +1443,9 @@ class Jukebox:
                       ducked=False, duck_level=None, base_volume=self._hook_base(t, style, rid))
         prepared = self._has_hook(style, "on_prepare")
         with self._start_lock:
+            if self._closed:
+                # Waehrend Geraetesuche/Pegel-Haken beendet: nichts mehr starten (F03).
+                return {"ok": False, "reason": "closed", "request_id": rid}
             with self._lock:
                 prev = self._player
                 prev_state = dict(self._state)
@@ -1453,6 +1466,9 @@ class Jukebox:
         ok, why = self._prepare(style, rid, t)          # lang, deshalb OHNE Start-Sperre
         with self._start_lock:
             snap = self.status()
+            if self._closed and snap.get("request_id") == rid and snap.get("state") == "preparing":
+                self._finish(snap, reason="stop", detail="closed", hook="on_stop")
+                return {"ok": False, "reason": "closed", "request_id": rid}
             if snap.get("request_id") != rid or snap.get("state") != "preparing":
                 # Waehrend der Vorbereitung gestoppt oder abgeloest: Abschluss lief schon.
                 return {"ok": False, "reason": "prepare_superseded", "request_id": rid}
@@ -1469,11 +1485,17 @@ class Jukebox:
         player = factory(mpv, self._pipe_name(rid), lambda ev, _rid=rid: self._on_player_event(_rid, ev))
         with self._lock:
             self._player = player
+        held = self._held_level()
+        if held is not None:
+            # Ein Halter senkt das Medium gerade: der Titel beginnt auf dessen Pegel (F18).
+            common = {**common, "ducked": True, "duck_level": held}
         self._set(state="starting", **common)
         try:
             base = common.get("base_volume")
-            player.start(t["file"], audio_device=device,
-                         volume=base if base is not None else self.config().get("volume"))
+            volume = base if base is not None else self.config().get("volume")
+            if held is not None:
+                volume = self._active_base({"base_volume": base}) * held
+            player.start(t["file"], audio_device=device, volume=volume)
         except Exception as e:  # noqa: BLE001
             self._finish(self.status(), reason="error", detail=f"mpv-Start: {e}")
             return {"ok": False, "reason": f"mpv-Start fehlgeschlagen: {e}", "request_id": rid}
@@ -1486,6 +1508,26 @@ class Jukebox:
     def stop(self) -> dict:
         with self._start_lock:
             return self._stop_locked()
+
+    def close(self) -> dict:
+        """Instanz beenden: laufende Wiedergabe stoppen und JEDEN weiteren Start sperren. Liegt
+        in derselben Start-Sperre wie der Player-Start: Ein vorher angenommener Druck (z. B. noch
+        in der Geraetesuche) erreicht danach keinen Player mehr (Codex R8 F03)."""
+        with self._start_lock:
+            self._closed = True
+            return self._stop_locked()
+
+    def _held_level(self) -> Optional[float]:
+        if self.held_duck_level is None:
+            return None
+        try:
+            v = self.held_duck_level()
+            if v is None or float(v) >= 1.0:
+                return None
+            return max(0.0, min(1.0, float(v)))
+        except Exception as e:  # noqa: BLE001 - der Halter haelt nie den Start auf
+            log.warning("Jukebox held_duck_level fehlgeschlagen (startet ungeduckt): %s", e)
+            return None
 
     def _stop_locked(self) -> dict:
         with self._lock:
