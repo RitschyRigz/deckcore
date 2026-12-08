@@ -84,6 +84,32 @@ the picks its category die supports via `register_library(..., picks=...)` (defa
 `deckcore.jukebox.PICKS`), and the card offers exactly those. `start()` returns once the first
 evaluation has filled the visual cache; folder watchers start after that.
 
+## Plugin buttons: special pages are instances
+
+A media library registered with `plugin=<kind>` (`register_library`) or a page without a library
+(`register_page_plugin`, e.g. a live candidate list) is an **instance** of that plugin kind. A key with
+action `plugin_page` (`{"plugin", "instance", "mode", "close_on_action"}`) opens its page; the target is
+derived from the instance, never stored. The page lives in memory only: its values (label, icon, layout,
+theme, section order, default view) are part of the instance config under `page`, so the instance is
+the single truth and `streamdeck_buttons.json` holds no plugin page.
+
+- **Settings at the key:** `plugin_settings(key)` / `set_plugin_settings(key, values)` render and save
+  the instance schema (source, content, page design, connections, events) in one save.
+- **Connections:** a host declares per instance which wiring exists (`register_connections`, switches with
+  `default` and optional `requires`, plus always-on entries); `connection_values(key)` gives the effective
+  switches. Optional key-level events (start/end/stop) run actions per title.
+- **More instances:** `register_plugin_kind` lets the editor create further instances (own runtime folder,
+  own keys); they are kept in `plugin_instances.json` and come back only while a key still opens them.
+- **Backup:** export and auto snapshots carry a `plugins` part (instances, page/connection/event values,
+  and keys marked `incomplete` when a config was unreadable). Importing an old backup without that part
+  converts it like the data step below.
+- **Legacy data:** `adopt_plugin_page(key)` turns a stored folder page into the instance page and folder
+  openers into plugin keys with the same behaviour; `convert_legacy_plugins()` does this for every
+  instance and writes the registration defaults of switches without an own value (idempotent). A tool
+  without a running service builds the same state with `register_builtin_plugins()`.
+
+Button IDs stay stable, so the Elgato plugin is unaffected.
+
 ## Status
 
 v0.1.0 — early but functional.

@@ -7161,6 +7161,49 @@ class DeckCoreService:
         self._save(); self._schedule_recompute(); self._publish_cfg()
         return {"ok": True, "page_written": page_written, "openers": openers, "deck": did}
 
+    def convert_legacy_plugins(self) -> dict:
+        """Datenschritt (Plan Bauabschnitt 6, Modell 8/10): jede Plugin-Instanz mit gespeicherter
+        Ordner-Seite oder Ordner-Oeffner umwandeln — ``adopt_plugin_page``, dieselbe Umwandlung wie der
+        Import alter Sicherungen — und die Schalter jeder angemeldeten Instanz, die noch keinen eigenen
+        Wert haben, ausdruecklich auf die Vorgabe der Anmeldung setzen (heutiges Verhalten bleibt).
+        Angelegte Instanzen tragen ihre Werte schon. Idempotent: ein zweiter Lauf aendert nichts.
+        Rueckgabe ``{converted, openers, switches, failed}``."""
+        report: dict = {"converted": [], "openers": 0, "switches": {}, "failed": []}
+        for key in self._plugin_libs():
+            if self._plugin_page_owner(key) != key:
+                continue                         # die Seite einer weiteren Quelle traegt ihr Besitzer
+            did = self._library_meta(key)["deck_id"]
+            deck = self._deck(did) if did else None
+            if deck is None or (deck.get("plugin") and not self._count_plugin_openers(did)):
+                continue
+            res = self.adopt_plugin_page(key)
+            if not res.get("ok"):
+                report["failed"].append({"key": key, "reason": res.get("reason") or "not_converted"})
+                continue
+            if res.get("page_written"):
+                report["converted"].append(key)
+            report["openers"] += int(res.get("openers") or 0)
+        for key, reg in list(self._connections.items()):
+            entry = self._libraries.get(key)
+            if entry is None or key in self._plugin_instances:
+                continue
+            lib = entry["get"]()
+            try:
+                raw = (lib.config() or {}).get("connections")
+            except Exception:  # noqa: BLE001
+                report["failed"].append({"key": key, "reason": "config_unreadable"})
+                continue
+            raw = dict(raw) if isinstance(raw, dict) else {}
+            missing = {s["id"]: s["default"] for s in reg["specs"]
+                       if s["kind"] == "switch" and not isinstance(raw.get(s["id"]), bool)}
+            if not missing:
+                continue
+            if self._plugin_write_config(lib, connections={**raw, **missing}):
+                report["switches"][key] = missing
+            else:
+                report["failed"].append({"key": key, "reason": "switches_not_written"})
+        return report
+
     def _legacy_page_values(self, key: str, deck: dict, did: str) -> dict:
         """Seiten-Einstellung aus einer gespeicherten Ordner-Seite (Datenschritt, Import alter
         Sicherungen). Standard der Seite = WIRKSAMES Verhalten des bisherigen Oeffners (Ansicht,
@@ -9721,11 +9764,10 @@ class DeckCoreService:
         self._publish_cfg()
         return out
 
-    async def start(self) -> None:
-        self._stop.clear()
-        self._loop = asyncio.get_running_loop()
-        self._recompute_wake = asyncio.Event()
-        self._first_eval = asyncio.Event()
+    def register_builtin_plugins(self) -> None:
+        """Eingebaute Plugin-Art Jukebox anmelden und die angelegten Instanzen wiederherstellen —
+        nach den Hosts, vor der Seitenableitung. ``start()`` ruft es auf; ein Werkzeug ohne laufenden
+        Dienst (Datenschritt, Strang deck-plugins-20261207-01) baut damit denselben Stand. Idempotent."""
         if "jukebox" not in self._libraries:
             self.register_library("jukebox", self.jukebox, self.populate_jukebox,
                                   action_type="jukebox", monitor_type="jukebox_state",
@@ -9739,6 +9781,13 @@ class DeckCoreService:
                                       inherit=("audio_device", "mpv_path", "volume", "search_slots"))
         # Angelegte Instanzen vor der Seitenableitung, damit ihre Seiten im ersten Stand stehen.
         self._restore_plugin_instances()
+
+    async def start(self) -> None:
+        self._stop.clear()
+        self._loop = asyncio.get_running_loop()
+        self._recompute_wake = asyncio.Event()
+        self._first_eval = asyncio.Event()
+        self.register_builtin_plugins()
         # Erst die erzeugten Tasten ableiten, dann Auswertung und Auslieferung starten: der erste
         # Stand, den ein Tablet bekommt, ist vollstaendig (Codex R2 F01).
         await asyncio.to_thread(self.prepare_generated)
