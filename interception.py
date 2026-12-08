@@ -38,27 +38,36 @@ class _Stroke(ctypes.Structure):
 _PREDICATE = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_int)
 
 
-def _candidate_dll_paths(configured: str | None) -> list:
-    """Reihenfolge: konfigurierter Pfad -> neben dem Modul/der App -> Standard-Download-Orte."""
-    out: list = []
-    if configured:
-        out.append(configured)
+def _candidate_dll_paths(configured: str | None):
+    """Kandidaten LAZY in Reihenfolge: konfigurierter Pfad -> neben dem Modul/der App ->
+    Standard-Download-Ort (``~/Down*/**/x64/interception.dll``).
+
+    Generator: der Aufrufer bricht beim ersten ladbaren Treffer ab, die Suche im Download-Ordner
+    laeuft also nur, wenn der konfigurierte Pfad fehlt. Bewusst KEINE rekursive Suche ueber das
+    ganze Benutzerverzeichnis: die konnte (Befund 08.12.2026) minutenlang laufen und hielt dabei
+    die Treiber-Sperre, sodass jede Statusabfrage haengen blieb."""
+    seen: set = set()
+
+    def _new(p) -> bool:
+        if not p or p in seen:
+            return False
+        seen.add(p)
+        return True
+
+    if configured and _new(configured):
+        yield configured
     here = Path(__file__).resolve().parent
-    out.append(str(here / "interception.dll"))
-    out.append(str(here.parent / "interception.dll"))
+    for p in (str(here / "interception.dll"), str(here.parent / "interception.dll")):
+        if _new(p):
+            yield p
     home = os.path.expanduser("~")
     try:
-        out += glob.glob(os.path.join(home, "Down*", "**", "x64", "interception.dll"), recursive=True)
-        out += glob.glob(os.path.join(home, "**", "library", "x64", "interception.dll"), recursive=True)
+        found = glob.glob(os.path.join(home, "Down*", "**", "x64", "interception.dll"), recursive=True)
     except Exception:  # noqa: BLE001
-        pass
-    # Duplikate raus, Reihenfolge erhalten
-    seen, uniq = set(), []
-    for p in out:
-        if p and p not in seen:
-            seen.add(p)
-            uniq.append(p)
-    return uniq
+        found = []
+    for p in found:
+        if _new(p):
+            yield p
 
 
 class Interception:
@@ -97,8 +106,7 @@ class Interception:
         if self._tried_load:
             return self._dll is not None
         self._tried_load = True
-        cands = _candidate_dll_paths(self._dll_path)
-        for p in cands:
+        for p in _candidate_dll_paths(self._dll_path):
             if not (p and os.path.isfile(p)):
                 continue
             try:
@@ -152,19 +160,22 @@ class Interception:
 
     def available(self) -> bool:
         """True, wenn DLL ladbar UND Treiber aktiv (mind. eine echte Tastatur sichtbar)."""
+        return bool(self.probe()["available"])
+
+    def probe(self) -> dict:
+        """EIN Durchlauf fuer den Status: ``{available, keyboards:[(device, hwid)], error}`` —
+        ein Context statt je einem fuer ``available`` und ``list_keyboards``."""
         with self._lock:
             if not self._load():
-                return False
+                return {"available": False, "keyboards": [], "error": self._err}
             ctx = self._dll.interception_create_context()
             if not ctx:
                 self._err = "Kein Context (Treiber nicht aktiv / Reboot nach Installation noetig)"
-                return False
+                return {"available": False, "keyboards": [], "error": self._err}
             try:
-                if self._list_keyboards(ctx):
-                    self._err = ""
-                    return True
-                self._err = "Keine Tastatur erkannt"
-                return False
+                kbds = self._list_keyboards(ctx)
+                self._err = "" if kbds else "Keine Tastatur erkannt"
+                return {"available": bool(kbds), "keyboards": kbds, "error": self._err}
             finally:
                 self._dll.interception_destroy_context(ctx)
 

@@ -112,6 +112,7 @@ from .winaudio import WinAudio   # Windows-Standard-Ausgabegerät lesen/setzen (
 from .presets import button_preset as _button_preset   # Editor-/Generator-Vorlagen (Symbol + Logik je Typ)
 from . import integrations as _integrations   # deklarative Integrations-Registry (Basis + Fremd-App; host-erweiterbar)
 from .scene_media import resolve_media_file
+from .bgprobe import BackgroundProbe   # Statusproben im eigenen Arbeiter (Anfrage wartet nie unbegrenzt)
 
 log = logging.getLogger("deckcore")
 
@@ -1794,6 +1795,9 @@ class DeckCoreService:
         self._interception = None   # Interception-Treiber (lazy) — Hardware-Tasten für Apps, die SendInput verwerfen (TTLS)
         self._itc_cfg: Optional[dict] = None   # runtime/interception.json (dll_path + keyboard_hwid), lazy geladen
         self._itc_state_cache: tuple = (None, 0.0)   # (button-state, monotonic) — Treiber-Status-Monitor gecacht (~5s)
+        # Treiber-Probe im eigenen Arbeiter: DLL-Suche/Kernel-Aufrufe können hängen → Status-Anfragen
+        # warten höchstens ITC_STATUS_WAIT_S und liefern sonst den letzten Stand bzw. „unbekannt".
+        self._itc_probe = BackgroundProbe(self._interception_probe, ttl=5.0, name="interception")
         self._arduino = None        # Arduino-HID-Bridge (lazy) — echter USB-HID-Chip, noch „echter" als der Treiber
         self._akb_cfg: Optional[dict] = None   # runtime/arduino.json (port), lazy geladen
         self._akb_state_cache: tuple = (None, 0.0)   # (button-state, monotonic) — Bridge-Status-Monitor gecacht (~5s)
@@ -2113,6 +2117,8 @@ class DeckCoreService:
                 st = self.interception_status() or {}
                 if st.get("available"):
                     return {"state": "ok", "detail": "Hardware-Treiber bereit (Interception)"}
+                if st.get("pending"):
+                    return {"state": "unknown", "detail": "Treiber-Status unbekannt (Abfrage läuft) · Standard-Tasten (SendInput) gehen"}
                 return {"state": "unknown", "detail": "Standard-Tasten (SendInput) · Treiber optional"}
         except Exception as e:  # noqa: BLE001
             return {"state": "off", "detail": f"Status-Fehler: {e}"}
@@ -8628,6 +8634,8 @@ class DeckCoreService:
         self._save_interception_cfg()
         if self._interception is not None:
             self._interception.configure(cfg.get("dll_path") or None)
+        self._itc_probe.invalidate()
+        self._itc_state_cache = (None, 0.0)
         return dict(cfg)
 
     def interception_calibrate(self, timeout_ms: int = 8000) -> dict:
@@ -8637,29 +8645,51 @@ class DeckCoreService:
         if itc is None:
             return {"ok": False, "error": "Interception-Modul nicht ladbar"}
         res = itc.learn_keyboard(timeout_ms=int(timeout_ms or 8000))
+        self._itc_probe.invalidate()
         if not res:
             return {"ok": False, "error": itc.last_error or "kein Tastendruck erkannt (Timeout)"}
         dev, hwid = res
         self.interception_set_config(keyboard_hwid=hwid or "")
         return {"ok": True, "device": dev, "keyboard_hwid": hwid or ""}
 
-    def interception_status(self) -> dict:
-        """Treiber-/Kalibrier-Status für den Makro-Editor."""
-        cfg = self._interception_cfg() or {}
+    ITC_STATUS_WAIT_S = 1.5   # so lange wartet eine Status-Anfrage höchstens auf die Treiber-Probe
+
+    def _interception_probe(self) -> dict:
+        """Läuft im Probe-Arbeiter (``self._itc_probe``) — darf blockieren, die Anfrage tut es nicht."""
         itc = self._get_interception()
         if itc is None:
-            return {"available": False, "error": "Modul nicht ladbar",
-                    "dll_path": cfg.get("dll_path") or "", "keyboard_hwid": cfg.get("keyboard_hwid") or "",
-                    "resolved_dll": "", "keyboards": []}
-        avail = itc.available()
-        return {
-            "available": bool(avail),
-            "dll_path": cfg.get("dll_path") or "",
-            "resolved_dll": itc.resolved_path,
-            "keyboard_hwid": cfg.get("keyboard_hwid") or "",
-            "keyboards": [{"device": d, "hwid": h} for d, h in itc.list_keyboards()],
-            "error": "" if avail else (itc.last_error or ""),
-        }
+            return {"available": False, "keyboards": [], "error": "Modul nicht ladbar", "resolved_dll": ""}
+        res = itc.probe()
+        res["resolved_dll"] = itc.resolved_path
+        return res
+
+    def interception_status(self, wait: Optional[float] = None) -> dict:
+        """Treiber-/Kalibrier-Status für den Makro-Editor. Blockiert NIE länger als ``wait``
+        (Default ``ITC_STATUS_WAIT_S``): die Treiber-Probe läuft in einem eigenen Arbeiter. Ist noch
+        kein Ergebnis da (oder hängt die Probe), kommt ``pending: True`` mit ``available: False``
+        und einem erklärenden ``error`` — die Ansicht zeigt dann „unbekannt"."""
+        cfg = self._interception_cfg() or {}
+        snap = self._itc_probe.get(self.ITC_STATUS_WAIT_S if wait is None else float(wait))
+        res = snap.get("value")
+        out = {"dll_path": cfg.get("dll_path") or "", "keyboard_hwid": cfg.get("keyboard_hwid") or ""}
+        if res is None:
+            run = snap.get("running_s") or 0.0
+            err = snap.get("error") or (f"Status unbekannt — Treiber-Abfrage läuft seit {run:.0f} s"
+                                        if run else "Status unbekannt")
+            out.update({"available": False, "pending": not snap.get("error"), "resolved_dll": "",
+                        "keyboards": [], "error": err, "running_s": run})
+            return out
+        avail = bool(res.get("available"))
+        out.update({
+            "available": avail,
+            "pending": False,
+            "resolved_dll": res.get("resolved_dll") or "",
+            "keyboards": [{"device": d, "hwid": h} for d, h in (res.get("keyboards") or [])],
+            "error": "" if avail else (res.get("error") or ""),
+            "age_s": snap.get("age_s"),
+            "running_s": snap.get("running_s") or 0.0,
+        })
+        return out
 
     def _act_obs(self, action: dict, btn: dict) -> dict:
         # OBS direkt (obs-websocket) — Szene wechseln / Quelle ein-aus / Stream / Aufnahme.
@@ -8737,7 +8767,8 @@ class DeckCoreService:
     def _mon_interception_status(self, mon: dict, btn: dict):
         """Hardware-Treiber-Status für die Button-Anzeige: 'ready' (Treiber da + kalibrierte Tastatur
         präsent / oder keine Kalibrierung nötig) · 'fallback' (Treiber da, aber kalibrierte Tastatur
-        fehlt → erstes erkanntes Gerät) · 'unavailable' (Treiber nicht bereit)."""
+        fehlt → erstes erkanntes Gerät) · 'unavailable' (Treiber nicht bereit) · 'unknown' (Treiber-
+        Probe noch ohne Ergebnis — sie läuft im eigenen Arbeiter, der Tick wartet nicht)."""
         return self.interception_button_state()
 
     def interception_button_state(self) -> str:
@@ -8747,7 +8778,9 @@ class DeckCoreService:
         state, ts = self._itc_state_cache
         if state is not None and now - ts < 5.0:
             return state
-        st = self.interception_status() or {}
+        st = self.interception_status(wait=0) or {}   # Monitor-Tick wartet nie auf den Treiber
+        if st.get("pending"):
+            return "unknown"                                     # noch kein Probe-Ergebnis → neutral, nicht cachen
         if not st.get("available"):
             state = "unavailable"
         else:
