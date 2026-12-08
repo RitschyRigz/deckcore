@@ -417,3 +417,43 @@ def test_f24_an_instance_file_unreadable_at_the_source_marks_the_bound_instance_
     assert res["partial"] is False and res["plugins"]["created"] == [key]
     btn = next(x for x in fresh2._buttons if x["id"] == "open_bett")
     assert fresh2._plugin_target(btn["action"]) == "plugin_" + key
+
+
+class _Page:
+    """Seiten-Plugin ohne Mediathek (wie Raid): Config mit Seite, gelesen ueber ``config()``."""
+
+    def __init__(self):
+        self.cfg = {"deck_id": "seite", "label": "Seite", "icon": "🚀"}
+
+    def config(self):
+        return json.loads(json.dumps(self.cfg))
+
+    def set_config(self, **kw):
+        self.cfg.update(json.loads(json.dumps(kw)))
+        return self.config()
+
+
+def _with_page(svc):
+    inst = _Page()
+    svc.register_page_plugin("seite", lambda: inst, plugin="seite", fallback_label="Seite")
+    return inst
+
+
+def test_f24_an_unreadable_instance_file_leaves_a_readable_page_plugin_out_of_incomplete(tmp_path):
+    a = _music(tmp_path / "a", b"A")
+    rt = tmp_path / "rt"
+    svc, key = _bound_second(tmp_path, rt, a)
+    _with_page(svc)
+    svc.upsert_button(_opener("open_seite", "seite"), place_on_deck="main")
+    (rt / "plugin_instances.json").write_text("{kaputt", encoding="utf-8")
+    src = _start(rt, a)
+    _with_page(src).cfg["page"] = {"layout": {"cols": 6}}
+    data = src.export_state()
+    assert data["plugins"]["incomplete"] == [key]                        # nur die fehlende Jukebox
+    assert data["plugins"]["configs"]["seite"]["page"]["layout"]["cols"] == 6
+    fresh = _start(tmp_path / "kopie", a)
+    page = _with_page(fresh)
+    page.cfg["page"] = {"layout": {"cols": 3}}
+    res = fresh.import_zip(src.export_zip())
+    assert res["partial"] is True and res["plugins"]["failed"] == [{"key": key, "reason": "source_unreadable"}]
+    assert page.cfg["page"]["layout"]["cols"] == 6                       # lesbare Seite kommt zurueck
