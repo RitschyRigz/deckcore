@@ -387,3 +387,33 @@ def test_f24_an_incomplete_instance_is_neither_created_nor_converted_and_is_repo
     res = used.import_state(old)
     assert "jukebox" not in res["plugins"]["converted"]
     assert used._deck("jukebox")["layout"]["cols"] == 7                  # Ziel bleibt unberuehrt
+
+
+def test_f24_an_instance_file_unreadable_at_the_source_marks_the_bound_instance_missing(tmp_path):
+    a = _music(tmp_path / "a", b"A")
+    rt = tmp_path / "rt"
+    svc, key = _bound_second(tmp_path, rt, a)
+    good = (rt / "plugin_instances.json").read_text(encoding="utf-8")
+    (rt / "plugin_instances.json").write_text("{kaputt", encoding="utf-8")
+    src = _start(rt, a)                                                  # Quelle startet mit unlesbarer Datei
+    assert key not in src._libraries
+    data = src.export_state()
+    assert data["plugins"]["instances"] == [] and data["plugins"]["incomplete"] == [key]
+    before = sorted(p.name for p in (rt / "streamdeck_backups").glob("snap_*.json"))
+    src._snap_t = -1e9                                                   # faelliger Auto-Snapshot entsteht nicht
+    src._snapshot()
+    assert sorted(p.name for p in (rt / "streamdeck_backups").glob("snap_*.json")) == before
+    fresh = _start(tmp_path / "kopie", a)                                # ZIP-Rundlauf auf ein frisches Ziel
+    res = fresh.import_zip(src.export_zip())
+    assert res["partial"] is True and {"key": key, "reason": "source_unreadable"} in res["plugins"]["failed"]
+    btn = next(x for x in fresh._buttons if x["id"] == "open_bett")
+    assert fresh._plugin_target(btn["action"]) == ""
+    # Quelldatei wieder lesbar: derselbe Rundlauf bringt die Seite
+    (rt / "plugin_instances.json").write_text(good, encoding="utf-8")
+    src = _start(rt, a)
+    assert src.export_state()["plugins"]["incomplete"] == []
+    fresh2 = _start(tmp_path / "kopie2", a)
+    res = fresh2.import_zip(src.export_zip())
+    assert res["partial"] is False and res["plugins"]["created"] == [key]
+    btn = next(x for x in fresh2._buttons if x["id"] == "open_bett")
+    assert fresh2._plugin_target(btn["action"]) == "plugin_" + key

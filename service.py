@@ -7223,6 +7223,17 @@ class DeckCoreService:
                 if reg["events"]:
                     out["events"] = out.get("events") if isinstance(out.get("events"), dict) else {}
             configs[key] = out
+        if getattr(self, "_plugin_instances_unreadable", False):
+            # F24 (Codex R20): Beim Start war die Instanzdatei unlesbar, also fehlen die dort
+            # gespeicherten Instanzen in der Anmeldung. Jede, die ein Oeffner noch nennt, steht
+            # als unvollstaendig in der Sicherung statt still zu fehlen.
+            for b in self._buttons:
+                for k in ("action", "long_action"):
+                    a = b.get(k)
+                    key = str(a.get("instance") or "") if isinstance(a, dict) and a.get("type") == "plugin_page" else ""
+                    if key and key not in self._libraries and key not in incomplete:
+                        log.warning("Sicherung: Instanzdatei unlesbar, %s als unvollstaendig vermerkt", key)
+                        incomplete.append(key)
         return {"version": self.PLUGIN_BACKUP_VERSION,
                 "instances": [dict(r) for r in self._plugin_instances.values()], "configs": configs,
                 "incomplete": incomplete}
