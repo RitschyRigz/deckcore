@@ -1753,6 +1753,10 @@ class DeckCoreService:
         # ihm Instanzen und Plugin-Configs (F23, Codex R18). Ein frueher faelliger wird vorgemerkt.
         self._snap_ready = False
         self._snap_pending = False
+        # Ein Speichervorgang am Button schreibt mehrere Stellen nacheinander (Seite, Schalter,
+        # Ereignisse): ein waehrenddessen faelliger Snapshot wartet bis zum Ende (F23, Codex R19).
+        self._snap_hold = 0
+        self._snap_held = False
         self._resolved: dict[str, dict] = {}      # id → {label,title,icon,image,color}
         self._last_eval: dict[str, float] = {}    # button-id → monotonic der letzten Auswertung
         self._sse_cache: dict[str, Any] = {}      # topic → letztes Payload
@@ -3129,6 +3133,9 @@ class DeckCoreService:
             if not force and not self._snap_ready:
                 self._snap_pending = True
                 return
+            if not force and self._snap_hold:
+                self._snap_held = True
+                return
             now = time.monotonic()
             if not force and now - self._snap_t < 300.0:
                 return
@@ -3191,6 +3198,8 @@ class DeckCoreService:
             self._save()
         self._load()          # normalisieren: Default-Deck garantieren, Decks sanitizen, Defaults additiv seeden
         self._reap_plugin_instances()          # angelegte Instanz ohne Oeffner in der Sicherung endet
+        # Fehler des Instanzabgleichs (Datensatzdatei nicht geschrieben) gehoeren in den Bericht (F13, R19).
+        plugins["failed"].extend(dict(f) for f in getattr(self, "_plugin_instance_failures", None) or [])
         if gen:
             self.prepare_generated(rescan=True)    # Zurueckspielen = bewusster Abgleich
         # F13 (Codex R18): ein Teilerfolg ist kein stiller Erfolg — der Editor zeigt Instanz und Grund.
@@ -7244,9 +7253,20 @@ class DeckCoreService:
         configs = configs if isinstance(configs, dict) else {}
         report: dict = {"backup": plugins is not None, "written": [], "created": [], "converted": [],
                         "defaults": [], "skipped": [], "failed": []}
+        # F24 (Codex R19): als unvollstaendig gesicherte Instanzen (Config war unlesbar) bleiben am Ziel
+        # unberuehrt — weder neu angelegt noch aus einer Altseite umgewandelt — und stehen im Bericht.
+        incomplete = {str(k) for k in ((plugins or {}).get("incomplete") or [])}
+        report["failed"].extend({"key": k, "reason": "source_unreadable"} for k in sorted(incomplete))
         # 1) Angelegte Instanzen, die ein Button der Sicherung oeffnet, wiederherstellen (wie beim Start:
         #    ohne Oeffner kommt keine Instanz wieder).
         created: set = set()
+        if plugins is not None and getattr(self, "_plugin_instances_unreadable", False):
+            # Instanzdatei am Ziel unlesbar: nichts anlegen (sie wird nie ueberschrieben), aber sagen,
+            # welche Instanz deshalb fehlt (F13, Codex R19).
+            report["failed"].extend(
+                {"key": str(r["id"]), "reason": "instances_unreadable"} for r in plugins.get("instances") or []
+                if isinstance(r, dict) and r.get("id") and self._plugin_instance_refs(str(r["id"]))
+                and str(r["id"]) not in self._libraries)
         if plugins is not None and not getattr(self, "_plugin_instances_unreadable", False):
             for raw in plugins.get("instances") or []:
                 if not (isinstance(raw, dict) and raw.get("id") and raw.get("plugin")
@@ -7255,6 +7275,8 @@ class DeckCoreService:
                 key = str(raw["id"])
                 if key in self._libraries or key in self._plugin_instances or not self._plugin_instance_refs(key):
                     continue
+                if key in incomplete:
+                    continue                                 # schon als source_unreadable gemeldet
                 rec = dict(json.loads(json.dumps(raw)), bound=True)
                 cfg = configs.get(key) if isinstance(configs.get(key), dict) else {}
                 self._plugin_instances[key] = rec            # damit _backup_values die ganze Config nimmt
@@ -7291,7 +7313,7 @@ class DeckCoreService:
         # 3) Altstand: eine Ordner-Seite der Sicherung (ohne Seiten-Wert im Plugin-Teil) wird die
         #    Seiten-Einstellung ihrer Instanz; die Oeffner wandelt _load (_ensure_plugin_page) um.
         for key in self._plugin_libs():
-            if self._plugin_page_owner(key) != key or "page" in (configs.get(key) or {}):
+            if self._plugin_page_owner(key) != key or "page" in (configs.get(key) or {}) or key in incomplete:
                 continue
             did = self._library_meta(key)["deck_id"]
             deck = next((d for d in self._decks if isinstance(d, dict) and d.get("id") == did
@@ -7655,6 +7677,18 @@ class DeckCoreService:
                             "show_category_titles": "Kategorie-Überschriften", "label_pos": "Name-Position"}
 
     def set_plugin_settings(self, key: str, values: dict) -> dict:
+        """Ein Speichervorgang am Button. Ein dabei faelliger Auto-Snapshot entsteht erst, wenn alle
+        Felder geschrieben sind (F23, Codex R19: sonst neues Layout mit altem Schalter)."""
+        self._snap_hold += 1
+        try:
+            return self._set_plugin_settings(key, values)
+        finally:
+            self._snap_hold -= 1
+            if not self._snap_hold and self._snap_held:
+                self._snap_held = False
+                self._snapshot()
+
+    def _set_plugin_settings(self, key: str, values: dict) -> dict:
         """Einstellungen einer Instanz schreiben: nur angebotene Felder. Inhalt ueber die Karte
         (dieselbe Pruefung), Quelle/Technik in die Instanz-Config, Seite in ihr Deck (das
         ``_save`` in die Config zurueckschreibt). Danach die Tasten neu ableiten."""

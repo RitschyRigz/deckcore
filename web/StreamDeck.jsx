@@ -441,9 +441,9 @@ function BackupCard({ onReload }) {
   const [snaps, setSnaps] = useState([])
   // F13 (Codex R18): Teilerfolg sichtbar — welche Plugin-Instanz nicht zurueckkam und warum.
   const pluginNote = (d) => {
-    const failed = ((d && d.plugins && d.plugins.failed) || []).filter((f) => f && f.key)
+    const failed = ((d && d.plugins && d.plugins.failed) || []).filter((f) => f && (f.key || f.reason))
     return failed.length ? ' · ⚠ nicht vollständig zurückgespielt: '
-      + failed.map((f) => f.key + ' (' + (f.reason || 'Fehler') + ')').join(', ') : ''
+      + failed.map((f) => (f.key || 'Instanzdatei') + ' (' + (f.reason || 'Fehler') + ')').join(', ') : ''
   }
   const loadSnaps = () => getJSON('/api/streamdeck/backups').then((d) => setSnaps(d.backups || [])).catch(() => {})
   useEffect(() => { loadSnaps() }, [])

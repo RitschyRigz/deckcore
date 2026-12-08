@@ -308,3 +308,82 @@ def test_f24_an_unreadable_config_is_marked_missing_not_backed_up_as_defaults(tm
     cfg = svc.export_state()["plugins"]["configs"]["jukebox"]
     assert cfg["page"]["layout"]["cols"] == 5 and cfg["events"]["on_start"] == ev
     assert cfg["connections"] == {"show": False, "reserve": False}
+
+
+# ── Codex R19: Reste zu F13, F23, F24 ─────────────────────────────────────────────────────────
+
+
+def _bound_second(tmp_path, rt, a):
+    b = _music(tmp_path / "b", b"B")
+    svc = _start(rt, a)
+    key = svc.create_plugin_instance("jukebox", library_dir=str(b))["key"]
+    svc.upsert_button(_opener("open_bett", key), place_on_deck="main")
+    return svc, key
+
+
+def test_f13_unreadable_or_unwritable_instance_file_is_a_reported_partial_import(tmp_path):
+    a = _music(tmp_path / "a", b"A")
+    svc, key = _bound_second(tmp_path, tmp_path / "rt", a)
+    with_b = json.loads(json.dumps(svc.export_state()))
+    # (a) Ziel mit unlesbarer Instanzdatei: B kommt nicht, und der Bericht sagt warum
+    copy = tmp_path / "kopie"
+    _start(copy, a)
+    (copy / "plugin_instances.json").write_text("{kaputt", encoding="utf-8")
+    target = _start(copy, a)
+    res = target.import_state(with_b)
+    assert res["partial"] is True and {"key": key, "reason": "instances_unreadable"} in res["plugins"]["failed"]
+    # (b) Sicherung ohne B, Instanzdatei nicht schreibbar: B endet, der Schreibfehler steht im Bericht
+    without_b = json.loads(json.dumps(with_b))
+    without_b["buttons"] = [x for x in without_b["buttons"] if x["id"] != "open_bett"]
+    for d in without_b["decks"]:
+        d["items"] = [it for it in d.get("items") or [] if it.get("button") != "open_bett"]
+    svc._write_plugin_instance_records = lambda: False
+    res = svc.import_state(without_b)
+    assert key not in svc._libraries
+    assert res["partial"] is True and {"key": key, "reason": "instances_not_written"} in res["plugins"]["failed"]
+
+
+def test_f23_one_editor_save_with_several_fields_lands_whole_in_the_snapshot(tmp_path):
+    a = _music(tmp_path / "a", b"A")
+    rt = tmp_path / "rt"
+    svc = _start(rt, a)
+    ev = [{"type": "http", "url": "http://x"}]
+    svc._snap_t = -1e9                                                   # Snapshot faellig
+    assert svc.set_plugin_settings("jukebox", {"layout.cols": 6, "conn.show": False,
+                                               "events.on_start": ev})["ok"]
+    name = svc.list_backups()[0]["name"]
+    snap = json.loads((rt / "streamdeck_backups" / name).read_text(encoding="utf-8"))
+    cfg = snap["plugins"]["configs"]["jukebox"]
+    assert cfg["page"]["layout"]["cols"] == 6 and cfg["connections"]["show"] is False
+    assert cfg["events"]["on_start"] == ev
+    # Den erzeugten Snapshot zurueckspielen: genau dieser Stand kommt wieder
+    assert svc.set_plugin_settings("jukebox", {"layout.cols": 2, "conn.show": True, "conn.reserve": True,
+                                               "events.on_start": []})["ok"]
+    assert svc.restore_backup(name)["ok"]
+    st = svc.plugin_settings("jukebox")["values"]
+    assert st["layout.cols"] == 6 and st["conn.show"] is False and st["events.on_start"] == ev
+
+
+def test_f24_an_incomplete_instance_is_neither_created_nor_converted_and_is_reported(tmp_path):
+    a = _music(tmp_path / "a", b"A")
+    svc, key = _bound_second(tmp_path, tmp_path / "rt", a)
+    path = svc._libraries[key]["get"]()._dir / "config.json"
+    path.write_text("{kaputt", encoding="utf-8")
+    data = json.loads(json.dumps(svc.export_state()))
+    assert data["plugins"]["incomplete"] == [key]
+    fresh = _start(tmp_path / "kopie", a)
+    res = fresh.import_state(data)
+    assert res["partial"] is True and {"key": key, "reason": "source_unreadable"} in res["plugins"]["failed"]
+    assert key not in fresh._libraries and key not in res["plugins"]["created"]
+    btn = next(x for x in fresh._buttons if x["id"] == "open_bett")
+    assert fresh._plugin_target(btn["action"]) == ""                     # ehrlich: kein Ziel, gemeldet
+    # Benutztes Deck: die Sicherung traegt noch die alte Ordnerseite der unvollstaendigen Jukebox
+    used = _start(tmp_path / "benutzt", a)
+    assert used.set_plugin_settings("jukebox", {"layout.cols": 7})["ok"]
+    old = json.loads(json.dumps(used.export_state()))
+    old["plugins"] = {"version": 1, "instances": [], "configs": {}, "incomplete": ["jukebox"]}
+    old["decks"].append({"id": "jukebox", "label": "Alt", "icon": "🎵", "folder": True,
+                         "layout": {"cols": 0}, "categories": [], "items": []})
+    res = used.import_state(old)
+    assert "jukebox" not in res["plugins"]["converted"]
+    assert used._deck("jukebox")["layout"]["cols"] == 7                  # Ziel bleibt unberuehrt
