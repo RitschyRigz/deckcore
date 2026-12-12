@@ -32,7 +32,8 @@ _CLSID_POLICY = "{870af99c-171d-4f9e-af0d-e63df40c2bc9}"
 _WATCH_IDLE = 20.0       # s ohne erneutes „watch" → Target nicht mehr sampeln
 _RERESOLVE = 1.0         # s → Standard-Render-Gerät neu auflösen (folgt Wechsel)
 _VOL_EVERY = 0.15        # s → Level/Mute nachlesen (selten); Peak jeden Tick
-_DEV_EVERY = 2.0         # s → Geräteliste neu lesen
+_DEV_EVERY = 2.0         # s → Geräte-KENNUNGEN vergleichen (billig, keine Eigenschaften)
+_DEV_FULL_EVERY = 60.0   # s → Namen auch ohne Änderung neu lesen (Umbenennung in Windows)
 _DEF_EVERY = 1.0         # s → Standard-Gerät-ID neu lesen
 _SESS_EVERY = 1.0        # s → Audio-Sessions (App-Mixer) neu auflösen (GetAllSessions ist nicht billig)
 _TICK = 0.08             # s → Loop-/Sende-Rate (~12 Hz)
@@ -95,13 +96,43 @@ class _Com:
         except Exception:  # noqa: BLE001
             return None
 
+    @staticmethod
+    def _active_render_endpoints():
+        """Aktive Render-Endpunkte (IMMDevice) über die reine Aufzählung — ohne Eigenschaften."""
+        import comtypes
+        from pycaw.pycaw import IMMDeviceEnumerator, EDataFlow
+        from pycaw.constants import CLSID_MMDeviceEnumerator
+        enum = comtypes.CoCreateInstance(
+            CLSID_MMDeviceEnumerator, IMMDeviceEnumerator, comtypes.CLSCTX_INPROC_SERVER)
+        coll = enum.EnumAudioEndpoints(EDataFlow.eRender.value, 1)   # 1 = DEVICE_STATE_ACTIVE
+        return [coll.Item(i) for i in range(coll.GetCount())]
+
+    def render_ids(self):
+        """Kennungen der aktiven Render-Geräte, OHNE eine Eigenschaft zu lesen (wenige ms).
+        ``None`` = nicht lesbar. Dient nur dem Vergleich „hat sich die Geräteliste geändert?"."""
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                return tuple(dev.GetId() for dev in self._active_render_endpoints())
+        except Exception:  # noqa: BLE001
+            return None
+
     def devices(self):
+        """Namen der aktiven Render-Geräte. Liest je Gerät ALLE Eigenschaften über den Windows-
+        Audiodienst — deshalb nur die aktiven Render-Geräte (nicht auch Aufnahme-, abgezogene und
+        nicht mehr vorhandene) und nur, wenn ``_DeviceList`` eine Änderung sieht (Befund 12.12.2026:
+        alle 2 s über 107 Geräte = 0,7–0,9 s je Durchlauf, im Zusammenspiel mit TikTok LIVE Studio
+        ruckelte der ganze Rechner im 2-s-Takt). Bewusst über ``CreateDevice`` je Endpunkt und nicht
+        über ``GetAllDevices(flow, state)``: die Argumente kennt die pycaw-Mindestversion nicht."""
         try:
             from pycaw.pycaw import AudioUtilities
             out = []
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")
-                for d in AudioUtilities.GetAllDevices():
+                for dev in self._active_render_endpoints():
+                    d = AudioUtilities.CreateDevice(dev)
+                    if d is None:
+                        continue
                     did = d.id or ""
                     if not did.startswith("{0.0.0."):
                         continue
@@ -362,6 +393,30 @@ class _Com:
                 break
 
 
+class _DeviceList:
+    """Hält die Geräteliste und liest sie nur neu, wenn sich die Kennungen der aktiven Render-Geräte
+    geändert haben — oder als Sicherheitsnetz alle ``_DEV_FULL_EVERY`` Sekunden (Umbenennung)."""
+
+    _UNREAD = object()
+
+    def __init__(self):
+        self.devices = []
+        self._ids = self._UNREAD
+        self._last_check = 0.0
+        self._last_full = 0.0
+
+    def refresh(self, com, now):
+        if self._ids is not self._UNREAD and (now - self._last_check) <= _DEV_EVERY:
+            return self.devices
+        self._last_check = now
+        ids = com.render_ids()
+        if self._ids is self._UNREAD or ids != self._ids or (now - self._last_full) > _DEV_FULL_EVERY:
+            self.devices = com.devices()
+            self._ids = ids
+            self._last_full = now
+        return self.devices
+
+
 def main() -> int:
     # COM auf DIESEM (einzigen COM-)Thread initialisieren.
     try:
@@ -391,10 +446,11 @@ def main() -> int:
 
     com = _Com()
     watched = {}        # key -> last_watch ts
+    device_list = _DeviceList()
     devices = []
     sessions = []
     default_id = None
-    last_dev = last_def = last_sess = 0.0
+    last_def = last_sess = 0.0
     available = None    # None bis zum ersten Lib-Check
 
     def emit(snaps):
@@ -441,8 +497,7 @@ def main() -> int:
             continue
 
         # Geräte/Standard periodisch auffrischen
-        if (now - last_dev) > _DEV_EVERY:
-            devices = com.devices(); last_dev = now
+        devices = device_list.refresh(com, now)
         if (now - last_def) > _DEF_EVERY:
             default_id = com.default_id("multimedia"); last_def = now
 
