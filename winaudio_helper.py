@@ -96,19 +96,24 @@ class _Com:
         except Exception:  # noqa: BLE001
             return None
 
+    @staticmethod
+    def _active_render_endpoints():
+        """Aktive Render-Endpunkte (IMMDevice) über die reine Aufzählung — ohne Eigenschaften."""
+        import comtypes
+        from pycaw.pycaw import IMMDeviceEnumerator, EDataFlow
+        from pycaw.constants import CLSID_MMDeviceEnumerator
+        enum = comtypes.CoCreateInstance(
+            CLSID_MMDeviceEnumerator, IMMDeviceEnumerator, comtypes.CLSCTX_INPROC_SERVER)
+        coll = enum.EnumAudioEndpoints(EDataFlow.eRender.value, 1)   # 1 = DEVICE_STATE_ACTIVE
+        return [coll.Item(i) for i in range(coll.GetCount())]
+
     def render_ids(self):
         """Kennungen der aktiven Render-Geräte, OHNE eine Eigenschaft zu lesen (wenige ms).
         ``None`` = nicht lesbar. Dient nur dem Vergleich „hat sich die Geräteliste geändert?"."""
         try:
-            import comtypes
-            from pycaw.pycaw import IMMDeviceEnumerator, EDataFlow
-            from pycaw.constants import CLSID_MMDeviceEnumerator
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")
-                enum = comtypes.CoCreateInstance(
-                    CLSID_MMDeviceEnumerator, IMMDeviceEnumerator, comtypes.CLSCTX_INPROC_SERVER)
-                coll = enum.EnumAudioEndpoints(EDataFlow.eRender.value, 1)   # 1 = DEVICE_STATE_ACTIVE
-                return tuple(coll.Item(i).GetId() for i in range(coll.GetCount()))
+                return tuple(dev.GetId() for dev in self._active_render_endpoints())
         except Exception:  # noqa: BLE001
             return None
 
@@ -117,13 +122,17 @@ class _Com:
         Audiodienst — deshalb nur die aktiven Render-Geräte (nicht auch Aufnahme-, abgezogene und
         nicht mehr vorhandene) und nur, wenn ``_DeviceList`` eine Änderung sieht (Befund 12.12.2026:
         alle 2 s über 107 Geräte = 0,7–0,9 s je Durchlauf, im Zusammenspiel mit TikTok LIVE Studio
-        ruckelte der ganze Rechner im 2-s-Takt)."""
+        ruckelte der ganze Rechner im 2-s-Takt). Bewusst über ``CreateDevice`` je Endpunkt und nicht
+        über ``GetAllDevices(flow, state)``: die Argumente kennt die pycaw-Mindestversion nicht."""
         try:
-            from pycaw.pycaw import AudioUtilities, EDataFlow
+            from pycaw.pycaw import AudioUtilities
             out = []
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")
-                for d in AudioUtilities.GetAllDevices(EDataFlow.eRender.value, 1):   # 1 = ACTIVE
+                for dev in self._active_render_endpoints():
+                    d = AudioUtilities.CreateDevice(dev)
+                    if d is None:
+                        continue
                     did = d.id or ""
                     if not did.startswith("{0.0.0."):
                         continue

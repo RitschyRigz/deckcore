@@ -71,3 +71,44 @@ def test_unreadable_ids_do_not_fall_back_to_constant_full_reads():
         dl.refresh(com, now)
         now += wh._TICK
     assert com.full_calls == 1
+
+
+# ── Codex R1 F01: Namenslesung ohne GetAllDevices-Argumente (pycaw-Mindestversion kennt keine) ──
+class _Dev:
+    def __init__(self, did, name, state="AudioDeviceState.Active"):
+        self.id, self.FriendlyName, self.state = did, name, state
+
+    def GetId(self):
+        return self.id
+
+
+class _OldAudioUtilities:
+    """Signatur der pycaw-Mindestversion: GetAllDevices() nimmt KEINE Argumente."""
+    created = []
+
+    @staticmethod
+    def GetAllDevices():
+        raise AssertionError("die Vollaufzählung aller Geräte darf nicht mehr laufen")
+
+    @staticmethod
+    def CreateDevice(dev):
+        _OldAudioUtilities.created.append(dev.id)
+        return dev
+
+
+def test_devices_reads_only_active_render_endpoints_with_minimum_pycaw(monkeypatch):
+    import types
+    endpoints = [_Dev("{0.0.0.00000000}.{a}", "Lautsprecher"),
+                 _Dev("{0.0.0.00000000}.{b}", ""),                                   # ohne Namen
+                 _Dev("{0.0.1.00000000}.{c}", "Mikrofon"),                          # kein Render-Präfix
+                 _Dev("{0.0.0.00000000}.{d}", "Abgezogen", "AudioDeviceState.Unplugged")]
+    monkeypatch.setattr(wh._Com, "_active_render_endpoints", staticmethod(lambda: list(endpoints)))
+    fake = types.ModuleType("pycaw.pycaw"); fake.AudioUtilities = _OldAudioUtilities
+    pkg = types.ModuleType("pycaw"); pkg.pycaw = fake
+    monkeypatch.setitem(sys.modules, "pycaw", pkg)
+    monkeypatch.setitem(sys.modules, "pycaw.pycaw", fake)
+    _OldAudioUtilities.created = []
+    com = wh._Com()
+    assert com.devices() == [{"id": "{0.0.0.00000000}.{a}", "name": "Lautsprecher"}]
+    assert com.render_ids() == tuple(d.id for d in endpoints)
+    assert len(_OldAudioUtilities.created) == len(endpoints)
