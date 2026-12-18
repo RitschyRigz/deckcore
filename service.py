@@ -130,6 +130,7 @@ _HTTP_TIMEOUT = 4.0       # Sekunden für poll/http
 # lange nicht erneut anfragen. Unter Windows kostet jede Ablehnung auf 127.0.0.1 rund 2 s; zehn
 # Tasten auf denselben Dienst hielten den Takt vor dem Stack-Start 20 s fest (Stream 30.10., F54).
 _REFUSED_BACKOFF_SEC = 10.0
+_COUPLING_RETRY_SEC = 60.0  # Kopplung: derselbe Wave-Link-Befehl fuer dieselbe Lage hoechstens so oft (Stream 17.12.2026)
 # Stream 30.09. (F10): eine Neuberechnung aller Tasten dauerte im Stream 3-6 s und hing am
 # Druck-Rueckweg. Ab dieser Dauer wird ein periodischer Takt mit Aufschluesselung geloggt
 # (Druck-Laeufe immer) — die Messung entscheidet, welche Monitor-Art korrigiert wird.
@@ -1841,6 +1842,8 @@ class DeckCoreService:
         self._eval_task: Optional[asyncio.Task] = None
         self._sse_task: Optional[asyncio.Task] = None
         self._coupling_task: Optional[asyncio.Task] = None
+        self._coupling_state: Optional[tuple] = None   # ((ziel, main), monotonic) des letzten Befehls
+        self._coupling_noted: Optional[tuple] = None   # zuletzt gemeldete Lage (einmal statt je Tick)
         self._audio_task: Optional[asyncio.Task] = None
         # Mediatheken (Ordner = Wahrheit, Ordnerwaechter je Instanz): key -> {"get": Instanz-
         # Getter, "populate": Tasten ableiten, "sig": letzter Fingerabdruck, "task": Waechter}.
@@ -9896,11 +9899,56 @@ class DeckCoreService:
             cur = (self._wl.main_output() or {}).get("outputDeviceId")
             if not cur:
                 return                       # Wave Link nicht verbunden / kein Main
-            if cur != win_id:
-                self._wl.set_main_output(win_id, win_id)
-                log.info("Kopplung: Wave-Link-Main -> Windows-Standard %s", win_id)
+            target = self._coupling_target(win_id)
+            if not target:
+                self._coupling_note(("unknown", win_id),
+                                    "Kopplung: Windows-Standard %s ist in Wave Link nicht als Ausgang "
+                                    "bekannt — Wave-Link-Main bleibt %s", win_id, cur)
+                return
+            if cur == target:
+                self._coupling_state = None
+                return
+            # Stream 17.12.2026: Wave Link nahm den Befehl an, blieb aber beim alten Gerät, und der
+            # naechste Tick setzte wieder (12.081 Logzeilen am Tag). Derselbe Befehl fuer dieselbe
+            # Lage geht deshalb hoechstens alle _COUPLING_RETRY_SEC erneut raus.
+            now = time.monotonic()
+            last = self._coupling_state
+            if last and last[0] == (target, cur) and (now - last[1]) < _COUPLING_RETRY_SEC:
+                return
+            self._coupling_state = ((target, cur), now)
+            self._wl.set_main_output(target, target)
+            if last and last[0] == (target, cur):
+                self._coupling_note(("stuck", target, cur),
+                                    "Kopplung: Wave Link uebernimmt %s nicht, Main bleibt %s — "
+                                    "neuer Versuch alle %.0f s", target, cur, _COUPLING_RETRY_SEC)
+            else:
+                log.info("Kopplung: Wave-Link-Main -> Windows-Standard %s", target)
         except Exception as e:  # noqa: BLE001
             log.debug("coupling tick fehlgeschlagen: %s", e)
+
+    def _coupling_target(self, win_id: str) -> Optional[str]:
+        """Der Wave-Link-Ausgang zum Windows-Standardgeraet. Erst die Kennung selbst; kennt Wave Link
+        sie nicht (Windows legt ein Geraet nach Neustart/Umstecken neu an, Wave Link behaelt die alte
+        Kennung — Stream 17.12.2026, Creative Pebble), dann genau ein Ausgang mit demselben
+        Windows-Namen. Sonst ``None``: kein Befehl an Wave Link."""
+        outs = [d for d in (self._wl.outputs() or []) if isinstance(d, dict)]
+        if any(d.get("id") == win_id for d in outs):
+            return win_id
+        name = next((str(d.get("name") or "") for d in (self._winaudio_devices() or [])
+                     if isinstance(d, dict) and d.get("id") == win_id), "")
+        key = " ".join(name.split()).casefold()
+        if not key:
+            return None
+        hits = [str(d.get("id")) for d in outs
+                if d.get("id") and " ".join(str(d.get("name") or "").split()).casefold() == key]
+        return hits[0] if len(hits) == 1 else None
+
+    def _coupling_note(self, key: tuple, msg: str, *args: Any) -> None:
+        """Eine Lage der Kopplung einmal melden statt in jedem Tick."""
+        if self._coupling_noted == key:
+            return
+        self._coupling_noted = key
+        log.warning(msg, *args)
 
     async def _audio_loop(self) -> None:
         """~15 Hz: pusht den Live-Snapshot der abonnierten Audio-Targets über ``streamdeck:audio``
