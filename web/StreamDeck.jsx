@@ -3873,6 +3873,13 @@ function ActionEditor({ action, options, onChange, replace, onPicked, onDraft, t
               <span class="muted conn-label">Modus</span>
               <select class="so-delay" value={action.mode || 'on'} onChange={(e) => onChange({ mode: e.currentTarget.value })}>
                 <option value="on">an</option><option value="off">aus</option>
+                {action.obsbot_action === 'tracking' && (
+                  <>
+                    <option value="toggle">umschalten</option>
+                    <option value="pause">pausieren (Zustand merken)</option>
+                    <option value="resume">wie vor der Pause</option>
+                  </>
+                )}
               </select>
             </div>
           )}

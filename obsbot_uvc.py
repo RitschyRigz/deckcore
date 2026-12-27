@@ -76,6 +76,8 @@ _AI_MODE_PAYLOAD = {
     0: bytes.fromhex("16020200") + b"\x00" * 56,   # 0 = Mensch-Einzel (VERIFIZIERT)
 }
 _TRACK_ON = _AI_MODE_PAYLOAD[0]
+# byte24 bei ausgeschaltetem Follow: 0, direkt nach dem Abschalten auch 6 (Readbacks im Deck-Log).
+_TRACK_OFF_READBACKS = (0, 6)
 
 # DirectShow CameraControlProperty-Enum (IAMCameraControl)
 _CC = {"Pan": 0, "Tilt": 1, "Roll": 2, "Zoom": 3, "Exposure": 4, "Iris": 5, "Focus": 6}
@@ -206,6 +208,7 @@ class ObsBotUVC:
         # Status-Cache (vom Worker gefüllt, von Readern gelesen)
         self._clock = threading.Lock()
         self._dev: dict = {}            # idx -> {connected,name,awake,tracking,byte24}
+        self._paused: dict = {}         # idx -> Follow war vor ``tracking_pause`` an (True/False)
         self._reachable_ts: float = -1e9
         self._want_ts: float = -1e9     # letzter Status-Leser (Idle-Stop)
         self._last_poll: float = -1e9
@@ -526,8 +529,9 @@ class ObsBotUVC:
 
     # Tracking / AI -------------------------------------------------------
     def tracking(self, on: Any, device: Any = None, mode: Any = 0) -> dict:
-        """Auto-Follow AN/AUS über XU-Selektor 6 (``16 02 <modus>``), mit echtem byte24-Readback."""
-        return self._submit(lambda: self._do_tracking(bool(on), device, mode),
+        """Auto-Follow AN/AUS über XU-Selektor 6 (``16 02 <modus>``), mit echtem byte24-Readback.
+        Eine ausdrückliche Wahl schlägt einen gemerkten Zustand aus ``tracking_pause``."""
+        return self._submit(lambda: self._explicit(device, lambda: self._do_tracking(bool(on), device, mode)),
                             label=f"Tracking {'an' if on else 'aus'} (Cam {self._idx(device) + 1})")
 
     def _do_tracking(self, on: bool, device: Any, mode: Any) -> dict:
@@ -553,8 +557,68 @@ class ObsBotUVC:
 
     def tracking_toggle(self, device: Any = None, mode: Any = 0) -> dict:
         """Umschalten anhand des ECHTEN Zustands (byte24), nicht optimistisch."""
-        return self._submit(lambda: self._do_toggle(device, mode),
+        return self._submit(lambda: self._explicit(device, lambda: self._do_toggle(device, mode)),
                             label=f"Tracking umschalten (Cam {self._idx(device) + 1})")
+
+    def _forget_pause(self, device: Any) -> None:
+        with self._clock:
+            self._paused.pop(self._idx(device), None)
+
+    def _explicit(self, device: Any, job) -> dict:
+        """Ausdrücklicher Schaltbefehl: erst wenn er wirklich läuft, verfällt der gemerkte Zustand
+        (ein abgewiesener Druck während einer Kamerafahrt ändert nichts)."""
+        self._forget_pause(device)
+        return job()
+
+    def tracking_pause(self, device: Any = None) -> dict:
+        """Follow für eine Kamerafahrt AUS und merken, ob er an war. Gegenstück: ``tracking_resume``.
+
+        Damit stellt ein Ablauf (Raumblick o.ä.) den Zustand wieder her, statt ihn am Ende blind
+        einzuschalten. Eine zweite Pause vor dem Wiederherstellen behält den gemerkten Zustand."""
+        return self._submit(lambda: self._do_pause(device),
+                            label=f"Tracking pausieren (Cam {self._idx(device) + 1})")
+
+    def _do_pause(self, device: Any) -> dict:
+        idx = self._idx(device)
+        h = self._handle(idx)
+        if h is None:
+            return {"success": False, "message": "OBSBOT-Kamera nicht gefunden"}
+        with self._clock:
+            known = idx in self._paused
+        if not known:
+            try:
+                d = self._ks(h.kc, h.node, _XU_U2, _SEL_AI, _KSP_GET)
+                b24 = d[_AI_BYTE] if d and len(d) > _AI_BYTE else None
+            except COMError:
+                b24 = None
+            if b24 is None:                 # nicht lesbar → letzter bekannter Stand
+                with self._clock:
+                    b24 = (self._dev.get(idx) or {}).get("byte24")
+            with self._clock:
+                self._paused[idx] = b24 is not None and b24 not in _TRACK_OFF_READBACKS
+        res = self._do_tracking(False, device, 0)
+        with self._clock:
+            was_on = self._paused.get(idx, False)
+        if res.get("success"):
+            res["message"] += f" · vorher {'AN' if was_on else 'AUS'}"
+        return res
+
+    def tracking_resume(self, device: Any = None, mode: Any = 0) -> dict:
+        """Follow nur dann wieder AN, wenn er vor ``tracking_pause`` an war; sonst bleibt er, wie er ist."""
+        idx = self._idx(device)
+        with self._clock:
+            was_on = self._paused.get(idx)
+        if not was_on:
+            self._forget_pause(device)
+            why = "war vorher aus" if was_on is False else "kein gemerkter Zustand"
+            return {"success": True, "message": f"Tracking unverändert ({why})"}
+
+        def job() -> dict:
+            res = self._do_tracking(True, device, mode)
+            if res.get("success"):
+                self._forget_pause(device)
+            return res
+        return self._submit(job, label=f"Tracking wiederherstellen (Cam {idx + 1})")
 
     def _do_toggle(self, device: Any, mode: Any) -> dict:
         h = self._handle(self._idx(device))
