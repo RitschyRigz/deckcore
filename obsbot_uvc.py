@@ -78,6 +78,8 @@ _AI_MODE_PAYLOAD = {
 _TRACK_ON = _AI_MODE_PAYLOAD[0]
 # byte24 bei ausgeschaltetem Follow: 0, direkt nach dem Abschalten auch 6 (Readbacks im Deck-Log).
 _TRACK_OFF_READBACKS = (0, 6)
+# So lange gilt ein gemerkter Follow-Zustand nach dem Wiederherstellen weiter (überlappende Abläufe).
+_PAUSE_LINGER = 60.0
 
 # DirectShow CameraControlProperty-Enum (IAMCameraControl)
 _CC = {"Pan": 0, "Tilt": 1, "Roll": 2, "Zoom": 3, "Exposure": 4, "Iris": 5, "Focus": 6}
@@ -208,7 +210,7 @@ class ObsBotUVC:
         # Status-Cache (vom Worker gefüllt, von Readern gelesen)
         self._clock = threading.Lock()
         self._dev: dict = {}            # idx -> {connected,name,awake,tracking,byte24}
-        self._paused: dict = {}         # idx -> Follow war vor ``tracking_pause`` an (True/False)
+        self._paused: dict = {}         # idx -> {on, until}: Follow-Stand vor ``tracking_pause``
         self._reachable_ts: float = -1e9
         self._want_ts: float = -1e9     # letzter Status-Leser (Idle-Stop)
         self._last_poll: float = -1e9
@@ -578,47 +580,59 @@ class ObsBotUVC:
         return self._submit(lambda: self._do_pause(device),
                             label=f"Tracking pausieren (Cam {self._idx(device) + 1})")
 
+    def _remembered(self, idx: int) -> Optional[dict]:
+        """Gemerkter Zustand, solange er gilt: bis zum Wiederherstellen, danach noch kurz weiter
+        (ein überlappender zweiter Ablauf zentriert erst später und braucht ihn auch noch)."""
+        with self._clock:
+            mem = self._paused.get(idx)
+            if mem and mem["until"] is not None and time.monotonic() > mem["until"]:
+                self._paused.pop(idx, None)
+                mem = None
+            return dict(mem) if mem else None
+
     def _do_pause(self, device: Any) -> dict:
         idx = self._idx(device)
         h = self._handle(idx)
         if h is None:
             return {"success": False, "message": "OBSBOT-Kamera nicht gefunden"}
-        with self._clock:
-            known = idx in self._paused
-        if not known:
+        mem = self._remembered(idx)
+        if mem is None or mem["until"] is not None:   # keine offene Pause → echten Stand lesen
             try:
                 d = self._ks(h.kc, h.node, _XU_U2, _SEL_AI, _KSP_GET)
                 b24 = d[_AI_BYTE] if d and len(d) > _AI_BYTE else None
             except COMError:
                 b24 = None
-            if b24 is None:                 # nicht lesbar → letzter bekannter Stand
-                with self._clock:
-                    b24 = (self._dev.get(idx) or {}).get("byte24")
             with self._clock:
-                self._paused[idx] = b24 is not None and b24 not in _TRACK_OFF_READBACKS
+                if b24 is None:             # nicht lesbar → letzter bekannter Stand
+                    b24 = (self._dev.get(idx) or {}).get("byte24")
+                mem = {"on": b24 is not None and b24 not in _TRACK_OFF_READBACKS, "until": None}
+                self._paused[idx] = dict(mem)
         res = self._do_tracking(False, device, 0)
-        with self._clock:
-            was_on = self._paused.get(idx, False)
         if res.get("success"):
-            res["message"] += f" · vorher {'AN' if was_on else 'AUS'}"
+            res["message"] += f" · vorher {'AN' if mem['on'] else 'AUS'}"
         return res
 
     def tracking_resume(self, device: Any = None, mode: Any = 0) -> dict:
         """Follow nur dann wieder AN, wenn er vor ``tracking_pause`` an war; sonst bleibt er, wie er ist."""
         idx = self._idx(device)
-        with self._clock:
-            was_on = self._paused.get(idx)
-        if not was_on:
-            self._forget_pause(device)
-            why = "war vorher aus" if was_on is False else "kein gemerkter Zustand"
-            return {"success": True, "message": f"Tracking unverändert ({why})"}
+        mem = self._remembered(idx)
+        if mem is None:
+            return {"success": True, "message": "Tracking unverändert (kein gemerkter Zustand)"}
+        if not mem["on"]:
+            self._linger(idx)
+            return {"success": True, "message": "Tracking unverändert (war vorher aus)"}
 
         def job() -> dict:
             res = self._do_tracking(True, device, mode)
             if res.get("success"):
-                self._forget_pause(device)
+                self._linger(idx)
             return res
         return self._submit(job, label=f"Tracking wiederherstellen (Cam {idx + 1})")
+
+    def _linger(self, idx: int) -> None:
+        with self._clock:
+            if idx in self._paused:
+                self._paused[idx]["until"] = time.monotonic() + _PAUSE_LINGER
 
     def _do_toggle(self, device: Any, mode: Any) -> dict:
         h = self._handle(self._idx(device))
